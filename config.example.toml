@@ -1,0 +1,40 @@
+# jev-proxy supervisor config. Do not put API keys in this file.
+# The process reads OPENCODE_GO_API_KEY and OPENROUTER_API_KEY from the
+# environment. dsh-jev loads them from ~/.config/dsh/*-api-key at runtime.
+#
+# mode:
+#   shadow   — forward worker traffic unchanged and log verdicts (default)
+#   advisory — append a short supervisor note at the tail of the next turn
+#   enforce  — replace a turn that is looping, policy-violating, or a
+#              confident premature stop with a synthetic correction
+
+mode = "shadow"
+
+# Loopback only. 127.0.0.1:0 lets the kernel pick a free port.
+listen = "127.0.0.1:0"
+
+# Every outbound request uses this proxy. Direct egress is not a fallback.
+upstream_proxy = "http://127.0.0.1:1080"
+
+# OpenCode Go origin. Clients use http://127.0.0.1:<port> with no /v1 suffix;
+# the proxy adds /v1 except when the client path already starts with /v1/.
+worker_origin = "https://opencode.ai/inference/go"
+
+# Jev is called on the Decisions API, not chat completions.
+decisions_url = "https://openrouter.ai/api/alpha/decisions"
+model = "typesafe/jev-1.14"
+
+# Rolling supervisor state sent to Jev. The worker transcript is not.
+state_cap_bytes = 32768
+
+# Consecutive identical tool name+args that count as a loop.
+loop_repeat = 3
+
+judge_timeout_secs = 20
+
+# enforce applies a previous Jev "stop" only when the highest noul is at least this.
+stop_noul = 0.7
+
+# Uncomment to override. Default is $XDG_STATE_HOME/jev-proxy/verdicts.jsonl
+# or ~/.local/state/jev-proxy/verdicts.jsonl.
+# verdicts_path = "/home/you/.local/state/jev-proxy/verdicts.jsonl"
