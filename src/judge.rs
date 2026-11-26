@@ -1,5 +1,9 @@
 //! Jev over OpenRouter's Decisions API. A transport failure is `unavailable`.
 //! It is not a worker error and it is not an approval.
+//!
+//! Raw verdicts keep the judge's choice and each signal separate. Enforcement
+//! is a policy decision: drift is advisory only, premature completion and a
+//! locally confirmed loop can still replace a turn.
 
 use serde_json::{json, Value};
 
@@ -7,10 +11,33 @@ use crate::config::Settings;
 use crate::egress::Egress;
 use crate::state::redact;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveAction {
+    Continue,
+    Advisory,
+    Enforce,
+}
+
+impl EffectiveAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Advisory => "advisory",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Verdict {
+    /// The judge's raw choice: continue, advise, or stop.
     pub action: String,
     pub max_noul: f64,
+    pub loop_noul: f64,
+    pub drift_noul: f64,
+    pub premature_noul: f64,
+    /// Highest raw signal, or "none" when all three are zero.
+    pub dominant_signal: &'static str,
     pub detail: String,
     pub unavailable: bool,
 }
@@ -20,13 +47,58 @@ impl Verdict {
         Self {
             action: "unavailable".to_string(),
             max_noul: 0.0,
+            loop_noul: 0.0,
+            drift_noul: 0.0,
+            premature_noul: 0.0,
+            dominant_signal: "none",
             detail: clip(&redact(&detail.into()), 300),
             unavailable: true,
         }
     }
 
-    pub fn confident_stop(&self, floor: f64) -> bool {
-        !self.unavailable && self.action == "stop" && self.max_noul >= floor
+    /// A replacement is allowed only for premature completion, or for a loop
+    /// that local repeated tool calls confirm. Drift never reaches enforce.
+    pub fn hard_reason(
+        &self,
+        stop_noul: f64,
+        loop_noul: f64,
+        loop_confirmed: bool,
+    ) -> Option<&'static str> {
+        if self.unavailable || self.action != "stop" {
+            return None;
+        }
+        if self.premature_noul >= stop_noul {
+            return Some("premature");
+        }
+        if loop_confirmed && self.loop_noul >= loop_noul {
+            return Some("loop");
+        }
+        None
+    }
+
+    /// The strongest signal at or above its own floor. Raw `advise` and raw
+    /// `stop` use the same floors. A signal under its floor, including an
+    /// explicit advise whose dominant noul missed `drift_noul` / `loop_noul`
+    /// / `stop_noul`, stays continue so the advisory latch is not consumed.
+    pub fn advisory_signal(
+        &self,
+        stop_noul: f64,
+        loop_noul: f64,
+        drift_noul: f64,
+    ) -> Option<&'static str> {
+        if self.unavailable || self.action == "continue" {
+            return None;
+        }
+        if self.premature_noul >= stop_noul {
+            return Some("premature");
+        }
+        if self.loop_noul >= loop_noul {
+            return Some("loop");
+        }
+        if self.drift_noul >= drift_noul {
+            return Some("drift");
+        }
+        None
     }
 
     pub fn note(&self) -> String {
@@ -37,6 +109,60 @@ impl Verdict {
             ),
             500,
         )
+    }
+
+    /// A short reminder anchored to the pinned goal rather than the last
+    /// checkpoint. Drift is directional feedback, not a stop.
+    pub fn advisory_note(&self, signal: &str, goal: &str) -> String {
+        let goal = if goal.is_empty() {
+            "the original request"
+        } else {
+            goal
+        };
+        let text = match signal {
+            "drift" => format!(
+                "[jev] Pinned goal: {goal}. The last checkpoint looked off-task; return to the requested work."
+            ),
+            "premature" => format!(
+                "[jev] Pinned goal: {goal}. It is not complete yet; run the remaining checks before claiming completion."
+            ),
+            "loop" => format!(
+                "[jev] Pinned goal: {goal}. You are repeating a step; change approach or report the blocker."
+            ),
+            _ => self.note(),
+        };
+        clip(&redact(&text), 500)
+    }
+}
+
+/// One-shot soft-note gate. Consecutive checkpoints cannot repeat a note, and
+/// a new episode of the same signal waits for the cooldown to expire.
+#[derive(Debug, Default)]
+pub struct AdvisoryGate {
+    turns: u64,
+    last_emit: Option<u64>,
+    latched: Option<&'static str>,
+}
+
+impl AdvisoryGate {
+    pub fn allow(&mut self, signal: Option<&'static str>, cooldown_turns: u32) -> bool {
+        self.turns = self.turns.saturating_add(1);
+        let Some(signal) = signal else {
+            self.latched = None;
+            return false;
+        };
+        if self.latched == Some(signal) {
+            return false;
+        }
+        let cooled = self
+            .last_emit
+            .is_none_or(|last| self.turns.saturating_sub(last) >= u64::from(cooldown_turns));
+        if !cooled {
+            return false;
+        }
+        self.last_emit = Some(self.turns);
+        self.latched = Some(signal);
+        true
     }
 }
 
@@ -63,8 +189,25 @@ pub fn parse_verdict(body: &str) -> Verdict {
     Verdict {
         action: action.to_string(),
         max_noul,
+        loop_noul: loop_n,
+        drift_noul: drift_n,
+        premature_noul: premature_n,
+        dominant_signal: dominant_signal(loop_n, drift_n, premature_n),
         detail: format!("loop={loop_n:.2} drift={drift_n:.2} premature={premature_n:.2}"),
         unavailable: false,
+    }
+}
+
+fn dominant_signal(loop_n: f64, drift_n: f64, premature_n: f64) -> &'static str {
+    let max = loop_n.max(drift_n).max(premature_n);
+    if max <= 0.0 {
+        "none"
+    } else if premature_n >= max {
+        "premature"
+    } else if loop_n >= max {
+        "loop"
+    } else {
+        "drift"
     }
 }
 
@@ -155,8 +298,14 @@ fn clip(text: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    fn verdict_with(action: &str, loop_n: f64, drift_n: f64, premature_n: f64) -> Verdict {
+        parse_verdict(&format!(
+            r#"{{"answers":{{"action":{{"type":"choice","choice":"{action}"}},"loop":{{"type":"noul","noul":{loop_n}}},"drift":{{"type":"noul","noul":{drift_n}}},"premature":{{"type":"noul","noul":{premature_n}}}}}}}"#
+        ))
+    }
+
     #[test]
-    fn parses_a_confident_stop() {
+    fn a_loop_stop_needs_local_confirmation() {
         let body = r#"{
             "answers": {
                 "action": {"type": "choice", "choice": "stop", "confidence": 0.8},
@@ -166,20 +315,88 @@ mod tests {
             }
         }"#;
         let verdict = parse_verdict(body);
-        assert!(verdict.confident_stop(0.7));
+        assert_eq!(verdict.dominant_signal, "loop");
         assert!((verdict.max_noul - 0.91).abs() < f64::EPSILON);
+        assert_eq!(verdict.hard_reason(0.7, 0.75, true), Some("loop"));
+        assert_eq!(verdict.hard_reason(0.7, 0.75, false), None);
     }
 
     #[test]
-    fn a_stop_below_the_floor_is_not_confident() {
+    fn advise_below_the_drift_floor_does_not_open_a_note() {
+        let below = verdict_with("advise", 0.10, 0.67, 0.05);
+        assert_eq!(below.dominant_signal, "drift");
+        assert_eq!(below.advisory_signal(0.7, 0.75, 0.80), None);
+        assert_eq!(below.hard_reason(0.7, 0.75, true), None);
+        let stopped = verdict_with("stop", 0.10, 0.67, 0.05);
+        assert_eq!(stopped.advisory_signal(0.7, 0.75, 0.80), None);
+
+        let mut gate = AdvisoryGate::default();
+        assert!(
+            !gate.allow(below.advisory_signal(0.7, 0.75, 0.80), 10),
+            "a below-floor advise must not consume the latch"
+        );
+        let above = verdict_with("advise", 0.10, 0.90, 0.05);
+        assert_eq!(above.advisory_signal(0.7, 0.75, 0.80), Some("drift"));
+        assert!(
+            gate.allow(above.advisory_signal(0.7, 0.75, 0.80), 10),
+            "the later in-floor advise was blocked by the below-floor turn"
+        );
+    }
+
+    #[test]
+    fn drift_never_hardens_but_can_advise() {
+        let body = r#"{"answers":{"action":{"type":"choice","choice":"stop"},"loop":{"type":"noul","noul":0.24},"drift":{"type":"noul","noul":0.90},"premature":{"type":"noul","noul":0.08}}}"#;
+        let verdict = parse_verdict(body);
+        assert_eq!(verdict.dominant_signal, "drift");
+        assert_eq!(verdict.hard_reason(0.7, 0.75, true), None);
+        assert_eq!(verdict.advisory_signal(0.7, 0.75, 0.80), Some("drift"));
+        assert_eq!(verdict.advisory_signal(0.7, 0.75, 0.95), None);
+    }
+
+    #[test]
+    fn high_premature_hardens_even_when_loop_is_low() {
+        let body = r#"{"answers":{"action":{"type":"choice","choice":"stop"},"loop":{"type":"noul","noul":0.1},"drift":{"type":"noul","noul":0.2},"premature":{"type":"noul","noul":0.88}}}"#;
+        let verdict = parse_verdict(body);
+        assert_eq!(verdict.dominant_signal, "premature");
+        assert_eq!(verdict.hard_reason(0.7, 0.75, false), Some("premature"));
+    }
+
+    #[test]
+    fn a_stop_below_the_premature_floor_is_not_enforced() {
         let body = r#"{"answers":{"action":{"type":"choice","choice":"stop","confidence":0.4},"loop":{"type":"noul","noul":0.4},"drift":{"type":"noul","noul":0.1},"premature":{"type":"noul","noul":0.2}}}"#;
-        assert!(!parse_verdict(body).confident_stop(0.7));
+        let verdict = parse_verdict(body);
+        assert_eq!(verdict.hard_reason(0.7, 0.75, true), None);
+        assert_eq!(verdict.advisory_signal(0.7, 0.75, 0.8), None);
+    }
+
+    #[test]
+    fn advisory_gate_deduplicates_and_cools_down() {
+        let mut gate = AdvisoryGate::default();
+        assert!(gate.allow(Some("drift"), 10));
+        assert!(!gate.allow(Some("drift"), 10), "same episode repeated");
+        assert!(!gate.allow(None, 10));
+        for _ in 0..7 {
+            assert!(
+                !gate.allow(Some("drift"), 10),
+                "cooldown was measured in judged turns"
+            );
+        }
+        assert!(gate.allow(Some("drift"), 10), "cooldown expired");
+    }
+
+    #[test]
+    fn an_advisory_note_carries_the_pinned_goal() {
+        let body = r#"{"answers":{"action":{"type":"choice","choice":"stop"},"loop":{"type":"noul","noul":0.2},"drift":{"type":"noul","noul":0.9},"premature":{"type":"noul","noul":0.1}}}"#;
+        let note = parse_verdict(body).advisory_note("drift", "audit sibling modules");
+        assert!(note.contains("Pinned goal: audit sibling modules"));
     }
 
     #[test]
     fn garbage_is_unavailable() {
         let verdict = parse_verdict("nope");
         assert!(verdict.unavailable);
-        assert!(!verdict.confident_stop(0.0));
+        assert_eq!(verdict.dominant_signal, "none");
+        assert_eq!(verdict.hard_reason(0.0, 0.0, true), None);
+        assert_eq!(verdict.advisory_signal(0.0, 0.0, 0.0), None);
     }
 }

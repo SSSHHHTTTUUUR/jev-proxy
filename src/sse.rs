@@ -1,11 +1,19 @@
-//! Synthetic corrective responses. OpenAI chat chunks are the path dsh uses
-//! for DeepSeek on OpenCode Go. The other families are covered so a catalog
-//! model that is not openai-completions still gets a readable correction.
+//! Synthetic corrective responses and inline verdict badges. OpenAI chat
+//! chunks are the path dsh uses for DeepSeek on OpenCode Go. The other families
+//! are covered so a catalog model that is not openai-completions still gets a
+//! readable correction.
+
+use std::collections::VecDeque;
 
 use axum::body::Body;
 use axum::http::{header, Response, StatusCode};
 use axum::response::IntoResponse;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+use crate::config::TuiField;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -34,7 +42,249 @@ pub fn wants_stream(body: &[u8]) -> bool {
         .unwrap_or(true)
 }
 
-pub fn synthetic(family: Family, text: &str, stream: bool) -> Response<Body> {
+/// A compact verdict shown inside the worker's own stream. The effective
+/// action and the judge's raw choice stay separate, like the verdict log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub action: &'static str,
+    pub raw_action: String,
+    pub loop_noul: f64,
+    pub drift_noul: f64,
+    pub premature_noul: f64,
+    pub reason: Option<String>,
+}
+
+impl Notice {
+    pub fn badge(&self) -> String {
+        let mut text = format!(
+            "[jev: {} (raw={}) · loop={:.2} drift={:.2} premature={:.2}]",
+            self.action,
+            sanitize(&self.raw_action),
+            self.loop_noul,
+            self.drift_noul,
+            self.premature_noul
+        );
+        if let Some(reason) = &self.reason {
+            text.push_str(" reason=");
+            text.push_str(&sanitize(reason));
+        }
+        text
+    }
+
+    /// `auto` puts every visual badge in `reasoning_content`. That block is
+    /// shown in the TUI and omitted from the next worker prompt. Synthetic
+    /// enforce replacements do not use this helper for their body; they
+    /// always write `delta.content`. `content` and `reasoning` force one field.
+    pub fn resolved_field(&self, configured: TuiField) -> TuiField {
+        match configured {
+            TuiField::Auto => TuiField::Reasoning,
+            other => other,
+        }
+    }
+
+    pub fn chunk(&self, configured: TuiField, template: Option<&Value>) -> String {
+        let text = format!("\n\n{}", self.badge());
+        let delta = match self.resolved_field(configured) {
+            TuiField::Content => json!({"content": text}),
+            _ => json!({"reasoning_content": text}),
+        };
+        let id = template
+            .and_then(|value| value.get("id"))
+            .cloned()
+            .unwrap_or_else(|| json!("chatcmpl-jev"));
+        let model = template
+            .and_then(|value| value.get("model"))
+            .cloned()
+            .unwrap_or_else(|| json!("jev-proxy"));
+        let created = template
+            .and_then(|value| value.get("created"))
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        let index = template
+            .and_then(|value| value.pointer("/choices/0/index"))
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        let chunk = json!({
+            "id": id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": index,
+                "delta": delta,
+                "finish_reason": null
+            }]
+        });
+        format!("data: {chunk}\n\n")
+    }
+}
+
+fn sanitize(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(120)
+        .collect()
+}
+
+/// Insert one badge event before the first `finish_reason` or `[DONE]` event.
+/// The judge is awaited only at that boundary, so ordinary chunks keep
+/// streaming while Jev is still thinking.
+pub fn with_notice<S, E>(
+    upstream: S,
+    judge: oneshot::Receiver<Option<Notice>>,
+    field: TuiField,
+) -> impl Stream<Item = Result<Bytes, E>>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Send + 'static,
+{
+    let state = NoticeStream {
+        upstream,
+        judge: Some(judge),
+        resolved: false,
+        notice: None,
+        buffer: Vec::new(),
+        out: VecDeque::new(),
+        failure: None,
+        finished: false,
+        inserted: false,
+        field,
+    };
+    futures_util::stream::unfold(state, |mut state| async move {
+        state.next_output().await.map(|item| (item, state))
+    })
+}
+
+struct NoticeStream<S, E> {
+    upstream: S,
+    judge: Option<oneshot::Receiver<Option<Notice>>>,
+    resolved: bool,
+    notice: Option<Notice>,
+    buffer: Vec<u8>,
+    out: VecDeque<Bytes>,
+    failure: Option<E>,
+    finished: bool,
+    inserted: bool,
+    field: TuiField,
+}
+
+impl<S, E> NoticeStream<S, E>
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
+    E: Send + 'static,
+{
+    async fn next_output(&mut self) -> Option<Result<Bytes, E>> {
+        loop {
+            if let Some(bytes) = self.out.pop_front() {
+                return Some(Ok(bytes));
+            }
+            if let Some(err) = self.failure.take() {
+                return Some(Err(err));
+            }
+            if self.finished {
+                return None;
+            }
+            if let Some(boundary) = event_boundary(&self.buffer) {
+                let event: Vec<u8> = self.buffer.drain(..boundary).collect();
+                let template = event_json(&event);
+                if is_final_event(&event) {
+                    self.resolve_judge().await;
+                    if !self.inserted {
+                        if let Some(notice) = &self.notice {
+                            self.out.push_back(Bytes::from(
+                                notice.chunk(self.field, template.as_ref()),
+                            ));
+                        }
+                        self.inserted = true;
+                    }
+                }
+                self.out.push_back(Bytes::from(event));
+                continue;
+            }
+            match self.upstream.next().await {
+                Some(Ok(bytes)) => self.buffer.extend_from_slice(&bytes),
+                Some(Err(err)) => {
+                    if !self.buffer.is_empty() {
+                        self.out
+                            .push_back(Bytes::from(std::mem::take(&mut self.buffer)));
+                    }
+                    self.failure = Some(err);
+                    self.finished = true;
+                }
+                None => {
+                    // A stream without a finish event has no safe insertion
+                    // point; forward its tail byte-for-byte.
+                    self.finished = true;
+                    if !self.buffer.is_empty() {
+                        self.out
+                            .push_back(Bytes::from(std::mem::take(&mut self.buffer)));
+                    }
+                }
+            }
+        }
+    }
+
+    async fn resolve_judge(&mut self) {
+        if self.resolved {
+            return;
+        }
+        self.resolved = true;
+        if let Some(judge) = self.judge.take() {
+            self.notice = judge.await.ok().flatten();
+        }
+    }
+}
+
+fn event_boundary(buffer: &[u8]) -> Option<usize> {
+    buffer
+        .windows(2)
+        .position(|window| window == b"\n\n")
+        .map(|index| index + 2)
+}
+
+fn event_json(event: &[u8]) -> Option<Value> {
+    let data = event_data(event)?;
+    serde_json::from_slice(data).ok()
+}
+
+fn event_data(event: &[u8]) -> Option<&[u8]> {
+    let text = std::str::from_utf8(event).ok()?;
+    let mut data = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            data = Some(rest.strip_prefix(' ').unwrap_or(rest).as_bytes());
+        }
+    }
+    data
+}
+
+fn is_final_event(event: &[u8]) -> bool {
+    let Some(data) = event_data(event) else {
+        return false;
+    };
+    if data == b"[DONE]" {
+        return true;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(data) else {
+        return false;
+    };
+    value
+        .get("choices")
+        .and_then(|choices| choices.as_array())
+        .is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| !choice["finish_reason"].is_null())
+        })
+}
+
+pub fn synthetic(
+    family: Family,
+    text: &str,
+    reasoning: Option<&str>,
+    stream: bool,
+) -> Response<Body> {
     if !stream {
         let payload = match family {
             Family::Anthropic => json!({
@@ -59,16 +309,22 @@ pub fn synthetic(family: Family, text: &str, stream: bool) -> Response<Body> {
                     "content": {"role": "model", "parts": [{"text": text}]}
                 }]
             }),
-            Family::Chat => json!({
-                "id": "chatcmpl-jev",
-                "object": "chat.completion",
-                "model": "jev-proxy",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": text},
-                    "finish_reason": "stop"
-                }]
-            }),
+            Family::Chat => {
+                let mut message = json!({"role": "assistant", "content": text});
+                if let Some(reasoning) = reasoning {
+                    message["reasoning_content"] = json!(reasoning);
+                }
+                json!({
+                    "id": "chatcmpl-jev",
+                    "object": "chat.completion",
+                    "model": "jev-proxy",
+                    "choices": [{
+                        "index": 0,
+                        "message": message,
+                        "finish_reason": "stop"
+                    }]
+                })
+            }
         };
         return (
             StatusCode::OK,
@@ -81,7 +337,7 @@ pub fn synthetic(family: Family, text: &str, stream: bool) -> Response<Body> {
         Family::Anthropic => anthropic(text),
         Family::Responses => responses(text),
         Family::Google => format!("data: {}\n\n", google_payload(text)),
-        Family::Chat => chat(text),
+        Family::Chat => chat(text, reasoning),
     };
     (
         StatusCode::OK,
@@ -91,7 +347,11 @@ pub fn synthetic(family: Family, text: &str, stream: bool) -> Response<Body> {
         .into_response()
 }
 
-fn chat(text: &str) -> String {
+fn chat(text: &str, reasoning: Option<&str>) -> String {
+    let mut delta = json!({"role": "assistant", "content": text});
+    if let Some(reasoning) = reasoning {
+        delta["reasoning_content"] = json!(reasoning);
+    }
     let first = json!({
         "id": "chatcmpl-jev",
         "object": "chat.completion.chunk",
@@ -99,7 +359,7 @@ fn chat(text: &str) -> String {
         "model": "jev-proxy",
         "choices": [{
             "index": 0,
-            "delta": {"role": "assistant", "content": text},
+            "delta": delta,
             "finish_reason": null
         }]
     });
@@ -191,4 +451,98 @@ pub fn correction(kind: &str, detail: &str) -> String {
     format!(
         "[jev] blocked a {kind} before it reached the worker. {detail} Continue the original task. Do not repeat the same tool call. Do not read credential files or bypass the proxy."
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notice(action: &'static str, reason: Option<&str>) -> Notice {
+        Notice {
+            action,
+            raw_action: "stop".to_string(),
+            loop_noul: 0.10,
+            drift_noul: 0.20,
+            premature_noul: 0.90,
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn badge_is_compact_and_auto_keeps_shadow_verdicts_in_reasoning() {
+        let badge = notice("continue", None).badge();
+        assert_eq!(
+            badge,
+            "[jev: continue (raw=stop) · loop=0.10 drift=0.20 premature=0.90]"
+        );
+        assert_eq!(
+            notice("continue", None).resolved_field(TuiField::Auto),
+            TuiField::Reasoning
+        );
+        assert_eq!(
+            notice("advisory", Some("drift")).resolved_field(TuiField::Auto),
+            TuiField::Reasoning
+        );
+        assert_eq!(
+            notice("enforce", Some("premature")).resolved_field(TuiField::Auto),
+            TuiField::Reasoning
+        );
+        assert_eq!(
+            notice("advisory", Some("drift")).resolved_field(TuiField::Content),
+            TuiField::Content
+        );
+    }
+
+    #[test]
+    fn a_badge_chunk_is_a_valid_openai_delta() {
+        let template =
+            json!({"id": "chatcmpl-up", "created": 7, "model": "m", "choices": [{"index": 0}]});
+        let text = notice("advisory", Some("drift")).chunk(TuiField::Content, Some(&template));
+        let data = text.strip_prefix("data: ").unwrap().trim_end();
+        let value: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(value["id"], "chatcmpl-up");
+        assert_eq!(value["created"], 7);
+        assert!(value["choices"][0]["finish_reason"].is_null());
+        let delta = value["choices"][0]["delta"]["content"].as_str().unwrap();
+        assert!(delta.starts_with("\n\n[jev: advisory"));
+        assert!(delta.contains("reason=drift"));
+
+        let auto = notice("advisory", Some("drift")).chunk(TuiField::Auto, Some(&template));
+        let auto_value: Value =
+            serde_json::from_str(auto.strip_prefix("data: ").unwrap().trim_end()).unwrap();
+        let auto_delta = &auto_value["choices"][0]["delta"];
+        assert!(auto_delta.get("content").is_none() || auto_delta["content"].is_null());
+        let reasoning = auto_delta["reasoning_content"].as_str().unwrap();
+        assert!(reasoning.contains("[jev: advisory"));
+    }
+
+    #[tokio::test]
+    async fn the_notice_lands_before_finish_and_done_only_once() {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Some(notice("continue", None))).unwrap();
+        let events = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let split = events.len() / 2;
+        let upstream = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&events.as_bytes()[..split])),
+            Ok(Bytes::copy_from_slice(&events.as_bytes()[split..])),
+        ]);
+        let chunks = with_notice(upstream, rx, TuiField::Auto)
+            .collect::<Vec<_>>()
+            .await;
+        let text = chunks
+            .into_iter()
+            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
+            .collect::<String>();
+        let badge = text.find("[jev: continue").unwrap();
+        let finish = text.find("\"finish_reason\":\"stop\"").unwrap();
+        let done = text.rfind("[DONE]").unwrap();
+        assert!(badge < finish && finish < done);
+        assert!(text.contains("\"reasoning_content\":\"\\n\\n[jev: continue"));
+        assert_eq!(text.matches("[jev: continue").count(), 1);
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
 }

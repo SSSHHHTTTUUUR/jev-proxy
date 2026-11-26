@@ -13,18 +13,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::TEMPLATE;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    #[default]
     Shadow,
     Advisory,
     Enforce,
-}
-
-impl Default for Mode {
-    fn default() -> Self {
-        Self::Shadow
-    }
 }
 
 impl std::fmt::Display for Mode {
@@ -36,6 +31,42 @@ impl std::fmt::Display for Mode {
         };
         f.write_str(name)
     }
+}
+
+/// How much of Jev's verdict appears inside the worker's own SSE stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiNotice {
+    /// Never add a badge; the byte stream stays untouched.
+    Off,
+    /// Badge an intervention, or a judge stop that crossed its signal floor.
+    #[default]
+    Stop,
+    /// Badge every answered checkpoint, including continue.
+    All,
+}
+
+impl std::fmt::Display for TuiNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Stop => "stop",
+            Self::All => "all",
+        })
+    }
+}
+
+/// Where the badge is delivered in an OpenAI-compatible delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuiField {
+    /// Content for interventions, reasoning for everything else.
+    #[default]
+    Auto,
+    /// Always append to the collapsible thinking block.
+    Reasoning,
+    /// Always render in the main chat transcript.
+    Content,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +92,20 @@ pub struct FileConfig {
     pub judge_timeout_secs: u64,
     #[serde(default = "default_stop_noul")]
     pub stop_noul: f64,
+    #[serde(default = "default_loop_noul")]
+    pub loop_noul: f64,
+    #[serde(default = "default_drift_noul")]
+    pub drift_noul: f64,
+    #[serde(default = "default_advisory_cooldown")]
+    pub advisory_cooldown_turns: u32,
+    /// Consecutive read-only tool turns on an implementation task before the
+    /// supervisor state asks the worker to start editing. Audits do not count.
+    #[serde(default = "default_read_only_streak_turns")]
+    pub read_only_streak_turns: u32,
+    #[serde(default = "default_tui_notice")]
+    pub tui_notice: TuiNotice,
+    #[serde(default = "default_tui_field")]
+    pub tui_field: TuiField,
     #[serde(default)]
     pub verdicts_path: Option<PathBuf>,
 }
@@ -92,6 +137,24 @@ fn default_timeout() -> u64 {
 fn default_stop_noul() -> f64 {
     0.7
 }
+fn default_loop_noul() -> f64 {
+    0.75
+}
+fn default_drift_noul() -> f64 {
+    0.80
+}
+fn default_advisory_cooldown() -> u32 {
+    10
+}
+fn default_read_only_streak_turns() -> u32 {
+    15
+}
+fn default_tui_notice() -> TuiNotice {
+    TuiNotice::Stop
+}
+fn default_tui_field() -> TuiField {
+    TuiField::Auto
+}
 
 impl Default for FileConfig {
     fn default() -> Self {
@@ -106,6 +169,12 @@ impl Default for FileConfig {
             loop_repeat: default_loop(),
             judge_timeout_secs: default_timeout(),
             stop_noul: default_stop_noul(),
+            loop_noul: default_loop_noul(),
+            drift_noul: default_drift_noul(),
+            advisory_cooldown_turns: default_advisory_cooldown(),
+            read_only_streak_turns: default_read_only_streak_turns(),
+            tui_notice: default_tui_notice(),
+            tui_field: default_tui_field(),
             verdicts_path: None,
         }
     }
@@ -186,6 +255,12 @@ pub struct Settings {
     pub loop_repeat: u32,
     pub judge_timeout: Duration,
     pub stop_noul: f64,
+    pub loop_noul: f64,
+    pub drift_noul: f64,
+    pub advisory_cooldown_turns: u32,
+    pub read_only_streak_turns: u32,
+    pub tui_notice: TuiNotice,
+    pub tui_field: TuiField,
     pub verdicts_path: PathBuf,
     pub worker_key: String,
     pub router_key: String,
@@ -206,6 +281,12 @@ impl Settings {
         if !(0.0..=1.0).contains(&file.stop_noul) {
             anyhow::bail!("stop_noul must be between 0 and 1");
         }
+        if !(0.0..=1.0).contains(&file.loop_noul) {
+            anyhow::bail!("loop_noul must be between 0 and 1");
+        }
+        if !(0.0..=1.0).contains(&file.drift_noul) {
+            anyhow::bail!("drift_noul must be between 0 and 1");
+        }
         if file.loop_repeat < 2 {
             anyhow::bail!("loop_repeat must be at least 2");
         }
@@ -214,6 +295,9 @@ impl Settings {
         }
         if file.judge_timeout_secs == 0 {
             anyhow::bail!("judge_timeout_secs must be at least 1");
+        }
+        if file.read_only_streak_turns == 0 {
+            anyhow::bail!("read_only_streak_turns must be at least 1");
         }
         if file.worker_origin.trim().is_empty() || file.decisions_url.trim().is_empty() {
             anyhow::bail!("worker_origin and decisions_url must be set");
@@ -229,6 +313,12 @@ impl Settings {
             loop_repeat: file.loop_repeat,
             judge_timeout: Duration::from_secs(file.judge_timeout_secs),
             stop_noul: file.stop_noul,
+            loop_noul: file.loop_noul,
+            drift_noul: file.drift_noul,
+            advisory_cooldown_turns: file.advisory_cooldown_turns,
+            read_only_streak_turns: file.read_only_streak_turns,
+            tui_notice: file.tui_notice,
+            tui_field: file.tui_field,
             verdicts_path: file.verdicts_path.unwrap_or_else(default_verdicts_path),
             worker_key,
             router_key,
@@ -249,6 +339,12 @@ impl Settings {
             loop_repeat: 3,
             judge_timeout: Duration::from_secs(2),
             stop_noul: 0.7,
+            loop_noul: 0.75,
+            drift_noul: 0.80,
+            advisory_cooldown_turns: 10,
+            read_only_streak_turns: 15,
+            tui_notice: TuiNotice::Stop,
+            tui_field: TuiField::Auto,
             verdicts_path: std::env::temp_dir().join("jev-proxy-test-verdicts.jsonl"),
             worker_key: "test-worker-key".to_string(),
             router_key: "test-router-key".to_string(),
@@ -361,6 +457,49 @@ mod tests {
     fn mode_is_not_a_cli_flag() {
         let err = parse_cli(["jev-proxy", "--mode", "enforce"]).unwrap_err();
         assert!(err.contains("jev.toml"));
+    }
+
+    #[test]
+    fn older_configs_get_the_new_signal_defaults() {
+        let cfg: FileConfig = toml::from_str("mode = \"shadow\"").unwrap();
+        assert_eq!(cfg.stop_noul, 0.7);
+        assert_eq!(cfg.loop_noul, 0.75);
+        assert_eq!(cfg.drift_noul, 0.80);
+        assert_eq!(cfg.advisory_cooldown_turns, 10);
+        assert_eq!(cfg.read_only_streak_turns, 15);
+        assert_eq!(cfg.tui_notice, TuiNotice::Stop);
+        assert_eq!(cfg.tui_field, TuiField::Auto);
+    }
+
+    #[test]
+    fn read_only_streak_rejects_zero_and_defaults_when_absent() {
+        let absent: FileConfig = toml::from_str("mode = \"shadow\"").unwrap();
+        assert_eq!(absent.read_only_streak_turns, 15);
+        let zero: FileConfig = toml::from_str("read_only_streak_turns = 0").unwrap();
+        let err = Settings::from_file(
+            zero,
+            &Cli {
+                listen: None,
+                upstream_proxy: None,
+                config: None,
+                port_file: None,
+            },
+            "worker".into(),
+            "router".into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("read_only_streak_turns"));
+    }
+
+    #[test]
+    fn tui_options_roundtrip_and_reject_unknown_values() {
+        let cfg: FileConfig =
+            toml::from_str("mode = \"shadow\"\ntui_notice = \"all\"\ntui_field = \"content\"")
+                .unwrap();
+        assert_eq!(cfg.tui_notice, TuiNotice::All);
+        assert_eq!(cfg.tui_field, TuiField::Content);
+        assert!(toml::from_str::<FileConfig>("tui_notice = \"sometimes\"").is_err());
+        assert!(toml::from_str::<FileConfig>("tui_field = \"stream\"").is_err());
     }
 
     #[test]

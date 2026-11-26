@@ -15,12 +15,12 @@ mod state;
 
 pub use config::{
     default_config_path, load_or_create, parse_cli, Cli, CliParse, FileConfig, Mode, Settings,
-    USAGE,
+    TuiField, TuiNotice, USAGE,
 };
 pub use egress::Egress;
 pub use enforce::{local_enforce, Hit};
 pub use http::ProxyApp;
-pub use judge::parse_verdict;
+pub use judge::{parse_verdict, AdvisoryGate, EffectiveAction, Verdict};
 pub use route::map_upstream;
 pub use splice::{splice_note, SpliceSkip};
 pub use state::{redact, RollingState};

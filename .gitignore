@@ -1,3 +1,6 @@
 /target
 /result
 .direnv
+*.log
+.env
+.env.*

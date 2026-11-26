@@ -1,24 +1,47 @@
 //! Compact supervisor memory. Jev sees this, not the worker transcript.
 //! Redaction applies only to state and logs. The forwarded worker body stays
 //! byte-for-byte so the provider KV cache is not invalidated.
+//!
+//! The initial objective and its explicit constraints are pinned at the top.
+//! Truncation removes the oldest middle history; the pinned header and the
+//! newest turns stay.
 
 use serde_json::{json, Value};
+
+use crate::enforce::{message_tool_batch, ToolCall};
 
 #[derive(Debug, Clone)]
 pub struct RollingState {
     goal: String,
+    task: &'static str,
+    constraints: Vec<String>,
     plan: String,
     recent: Vec<String>,
     signals: Vec<String>,
+    seen_messages: usize,
+    /// Inspection key → how many times that file/range was read.
+    read_counts: Vec<(String, u32)>,
+    read_only_streak: u32,
+    read_only_streak_turns: u32,
+    /// Set once an implementation task has crossed the streak threshold.
+    /// Cleared by the next mutating turn so a later streak can fire again.
+    streak_signal: Option<String>,
 }
 
 impl Default for RollingState {
     fn default() -> Self {
         Self {
             goal: String::new(),
+            task: "unspecified",
+            constraints: Vec::new(),
             plan: String::new(),
             recent: Vec::new(),
             signals: Vec::new(),
+            seen_messages: 0,
+            read_counts: Vec::new(),
+            read_only_streak: 0,
+            read_only_streak_turns: 15,
+            streak_signal: None,
         }
     }
 }
@@ -28,35 +51,140 @@ impl RollingState {
         let Ok(value) = serde_json::from_str::<Value>(body) else {
             return;
         };
-        if let Some(messages) = value.get("messages").and_then(|m| m.as_array()) {
-            if self.goal.is_empty() {
-                if let Some(text) = messages.iter().find_map(|msg| {
-                    if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
-                        message_text(msg)
-                    } else {
-                        None
-                    }
-                }) {
-                    self.goal = redact(&clip(&text, 1500));
-                }
-            }
-            if let Some(text) = messages.iter().rev().find_map(|msg| {
-                if msg.get("role").and_then(|r| r.as_str()) == Some("user") {
-                    message_text(msg)
-                } else {
-                    None
-                }
-            }) {
-                self.plan = redact(&clip(&text, 800));
-            }
-            for call in crate::enforce::tool_calls(&value) {
-                let line = format!("{} {}", call.name, clip(&redact(&call.args), 180));
-                self.recent.push(line);
+        let Some(messages) = value.get("messages").and_then(|m| m.as_array()) else {
+            return;
+        };
+        if self.goal.is_empty() {
+            if let Some(text) = messages.iter().find_map(real_user_text) {
+                self.goal = redact(&clip(&text, 1500));
+                let (task, constraints) = classify_task(&text);
+                self.task = task;
+                self.constraints = constraints;
             }
         }
+        if let Some(text) = messages.iter().rev().find_map(real_user_text) {
+            let plan = redact(&clip(&text, 800));
+            if !plan.is_empty() {
+                self.plan = plan;
+            }
+        }
+        if messages.len() < self.seen_messages {
+            // A compacted or replaced transcript: reread it without keeping
+            // stale duplicate tool lines or read counters.
+            self.seen_messages = 0;
+            self.recent.clear();
+            self.reset_read_tracking();
+        }
+        let start = self.seen_messages.min(messages.len());
+        for msg in &messages[start..] {
+            let batch = message_tool_batch(msg);
+            if !batch.is_empty() {
+                self.record_batch(&batch);
+            }
+        }
+        self.seen_messages = messages.len();
         while self.recent.len() > 12 {
             self.recent.remove(0);
         }
+        while self.signals.len() > 8 {
+            self.signals.remove(0);
+        }
+        self.anchor_streak_signal();
+    }
+
+    pub fn set_read_only_streak_turns(&mut self, turns: u32) {
+        self.read_only_streak_turns = turns.max(1);
+    }
+
+    fn record_batch(&mut self, batch: &[ToolCall]) {
+        let read_only = batch.iter().all(is_read_only_call);
+        let mut parts = Vec::with_capacity(batch.len());
+        for call in batch {
+            parts.push(self.summarize_tracked(call));
+        }
+        let line = if parts.len() == 1 {
+            parts.pop().unwrap_or_default()
+        } else {
+            let kind = if read_only {
+                "parallel-read"
+            } else {
+                "parallel"
+            };
+            clip(
+                &format!("{kind} {}: {}", batch.len(), parts.join("; ")),
+                600,
+            )
+        };
+        self.recent.push(line);
+        self.note_turn(read_only);
+    }
+
+    fn summarize_tracked(&mut self, call: &ToolCall) -> String {
+        let Some(inspection) = inspection_of(call) else {
+            return summarize_call(call);
+        };
+        let key = inspection.key();
+        let repeated = self.note_inspection(&key);
+        if repeated {
+            self.push_signal(format!("repeated-read {key}"));
+        }
+        let mut line = format!("bash {key}");
+        if repeated {
+            line.push_str(" repeated");
+        }
+        clip(&line, 240)
+    }
+
+    fn note_inspection(&mut self, key: &str) -> bool {
+        if let Some((_, count)) = self.read_counts.iter_mut().find(|(seen, _)| seen == key) {
+            *count = count.saturating_add(1);
+            return *count > 1;
+        }
+        self.read_counts.push((key.to_string(), 1));
+        if self.read_counts.len() > 64 {
+            self.read_counts.remove(0);
+        }
+        false
+    }
+
+    fn note_turn(&mut self, read_only: bool) {
+        if !read_only {
+            self.read_only_streak = 0;
+            if self.streak_signal.take().is_some() {
+                self.signals
+                    .retain(|signal| !signal.starts_with("read-only-streak "));
+            }
+            return;
+        }
+        self.read_only_streak = self.read_only_streak.saturating_add(1);
+        if self.task == "implementation"
+            && self.streak_signal.is_none()
+            && self.read_only_streak >= self.read_only_streak_turns
+        {
+            let signal = format!(
+                "read-only-streak {}: implementation task has no edit/write; begin editing",
+                self.read_only_streak
+            );
+            self.streak_signal = Some(signal.clone());
+            self.push_signal(signal);
+        }
+    }
+
+    fn reset_read_tracking(&mut self) {
+        self.read_counts.clear();
+        self.read_only_streak = 0;
+        self.streak_signal = None;
+        self.signals.retain(|signal| {
+            !signal.starts_with("repeated-read ") && !signal.starts_with("read-only-streak ")
+        });
+    }
+
+    fn anchor_streak_signal(&mut self) {
+        let Some(signal) = self.streak_signal.clone() else {
+            return;
+        };
+        self.signals.retain(|existing| existing != &signal);
+        self.signals.push(signal);
         while self.signals.len() > 8 {
             self.signals.remove(0);
         }
@@ -77,33 +205,49 @@ impl RollingState {
         }
     }
 
-    /// JSON object, never larger than `cap` bytes. Oldest tool lines go first.
+    /// The pinned objective, redacted when it was observed. Used in advisory
+    /// notes so corrections point at the original request, not the last step.
+    pub fn goal_hint(&self, max: usize) -> String {
+        clip(&self.goal, max)
+    }
+
+    /// Compact tail for the verdict log. Newest lines stay in chronological
+    /// order so a reader can see the batch that produced this checkpoint.
+    pub fn recent_tools(&self, limit: usize) -> Vec<String> {
+        let start = self.recent.len().saturating_sub(limit);
+        self.recent[start..]
+            .iter()
+            .map(|line| clip(line, 240))
+            .collect()
+    }
+
+    /// JSON object, never larger than `cap` bytes. Oldest middle history goes
+    /// first; the pinned header and the newest turns are never dropped.
     pub fn render(&self, cap: usize) -> String {
         let cap = cap.max(256);
-        let mut recent = self.recent.clone();
         let mut goal = self.goal.clone();
         let mut plan = self.plan.clone();
+        let mut recent = self.recent.clone();
         loop {
-            let rendered = json!({
-                "goal": goal,
-                "plan": plan,
-                "recent": recent,
-                "signals": self.signals,
-            })
-            .to_string();
+            let rendered = self.render_parts(&goal, &plan, &recent);
             if rendered.len() <= cap {
                 return rendered;
             }
-            if !recent.is_empty() {
+            if recent.len() > 2 {
                 recent.remove(0);
                 continue;
             }
-            if plan.len() > 80 {
-                plan.truncate(plan.len() / 2);
+            if !plan.is_empty() {
+                plan.clear();
                 continue;
             }
-            if goal.len() > 80 {
-                goal.truncate(goal.len() / 2);
+            if recent.len() > 1 {
+                recent.remove(0);
+                continue;
+            }
+            if goal.len() > 64 {
+                // Only when the cap cannot hold even the header and one turn.
+                goal = clip(&goal, goal.len() / 2);
                 continue;
             }
             let mut shrunk = rendered;
@@ -111,6 +255,509 @@ impl RollingState {
             return shrunk;
         }
     }
+
+    fn render_parts(&self, goal: &str, plan: &str, recent: &[String]) -> String {
+        let pinned = json!({
+            "task": self.task,
+            "objective": goal,
+            "constraints": self.constraints,
+        });
+        // Manual key order keeps the pinned header first regardless of the
+        // JSON map implementation.
+        format!(
+            "{{\"pinned\":{pinned},\"plan\":{},\"recent\":{},\"signals\":{}}}",
+            serde_json::to_string(plan).unwrap_or_else(|_| "\"\"".to_string()),
+            serde_json::to_string(recent).unwrap_or_else(|_| "[]".to_string()),
+            serde_json::to_string(&self.signals).unwrap_or_else(|_| "[]".to_string()),
+        )
+    }
+}
+
+fn real_user_text(msg: &Value) -> Option<String> {
+    if msg.get("role").and_then(|r| r.as_str()) != Some("user") {
+        return None;
+    }
+    let text = message_text(msg)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_proxy_note(trimmed) {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn is_proxy_note(text: &str) -> bool {
+    text.trim_start().starts_with("[jev]")
+}
+
+fn classify_task(text: &str) -> (&'static str, Vec<String>) {
+    let lower = text.to_ascii_lowercase();
+    let explicit_read_only = [
+        "read-only",
+        "readonly",
+        "do not modify",
+        "don't modify",
+        "no changes",
+        "without changing",
+        "without modifying",
+        "non-destructive",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let implementation = [
+        "implement",
+        "refactor",
+        "fix ",
+        "bug",
+        "add ",
+        "create ",
+        "write ",
+        "update ",
+        "modify",
+        "migrat",
+        "patch ",
+        "build ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let investigation = [
+        "audit",
+        "investigat",
+        "inspect",
+        "review",
+        "analy",
+        "research",
+        "explore",
+        "survey",
+        "assess",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let task = if explicit_read_only {
+        "read-only"
+    } else {
+        match (implementation, investigation) {
+            (true, true) => "mixed",
+            (true, false) => "implementation",
+            (false, true) => "read-only",
+            (false, false) => "unspecified",
+        }
+    };
+    let mut constraints = Vec::new();
+    if explicit_read_only {
+        constraints.push("do not modify files".to_string());
+    } else if task == "read-only" {
+        constraints.push("read-only investigation".to_string());
+    } else if task == "mixed" {
+        constraints.push("investigation before implementation".to_string());
+    } else if task == "implementation" {
+        constraints.push("implementation task".to_string());
+    }
+    if lower.contains("test") || lower.contains("verif") {
+        constraints.push("verify with tests".to_string());
+    }
+    (task, constraints)
+}
+
+fn summarize_call(call: &ToolCall) -> String {
+    let detail = call_arg_hint(call);
+    if detail.is_empty() {
+        call.name.clone()
+    } else {
+        clip(&format!("{} {detail}", call.name), 240)
+    }
+}
+
+fn call_arg_hint(call: &ToolCall) -> String {
+    let mut raw = String::new();
+    if let Ok(value) = serde_json::from_str::<Value>(&call.args) {
+        for key in [
+            "path",
+            "file_path",
+            "filePath",
+            "file",
+            "pattern",
+            "query",
+            "glob",
+            "command",
+            "cmd",
+            "url",
+        ] {
+            if let Some(text) = value.get(key).and_then(Value::as_str) {
+                raw = text.to_string();
+                break;
+            }
+        }
+    }
+    if raw.is_empty() {
+        raw = call.args.clone();
+    }
+    clip(&redact(&one_line(&raw)), 140)
+}
+
+fn is_read_only_call(call: &ToolCall) -> bool {
+    let name = call.name.to_ascii_lowercase();
+    if [
+        "read",
+        "view",
+        "cat",
+        "grep",
+        "rg",
+        "glob",
+        "find",
+        "ls",
+        "list",
+        "search",
+        "head",
+        "tail",
+        "read_file",
+        "readfile",
+        "readmultiplefiles",
+    ]
+    .contains(&name.as_str())
+        || name.contains("read")
+        || name.contains("search")
+        || name.contains("grep")
+        || name.contains("glob")
+        || name.contains("list")
+    {
+        return true;
+    }
+    if !matches!(name.as_str(), "bash" | "shell" | "exec" | "terminal") {
+        return false;
+    }
+    let args = call.args.to_ascii_lowercase();
+    if [
+        ">>", " > ", " -i", "rm ", "mv ", "cp ", "touch ", "mkdir ", "sed -i", "tee ",
+    ]
+    .iter()
+    .any(|needle| args.contains(needle))
+    {
+        return false;
+    }
+    [
+        "rg ",
+        "grep ",
+        "cat ",
+        "sed -n",
+        "head ",
+        "tail ",
+        "ls ",
+        "find ",
+        "fd ",
+        "git status",
+        "git diff",
+        "git log",
+        "wc ",
+        "pwd",
+        "tree ",
+    ]
+    .iter()
+    .any(|needle| args.contains(needle))
+}
+
+struct Inspection {
+    kind: &'static str,
+    target: String,
+    range: Option<String>,
+}
+
+impl Inspection {
+    fn key(&self) -> String {
+        match &self.range {
+            Some(range) => format!("{} {}:{}", self.kind, self.target, range),
+            None => format!("{} {}", self.kind, self.target),
+        }
+    }
+}
+
+fn inspection_of(call: &ToolCall) -> Option<Inspection> {
+    if !is_shell_name(&call.name) || !is_read_only_call(call) {
+        return None;
+    }
+    parse_inspection(&command_text(call)?)
+}
+
+fn is_shell_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "bash" | "shell" | "exec" | "terminal"
+    )
+}
+
+fn command_text(call: &ToolCall) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<Value>(&call.args) {
+        for key in ["command", "cmd"] {
+            if let Some(text) = value.get(key).and_then(Value::as_str) {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    let trimmed = call.args.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_inspection(command: &str) -> Option<Inspection> {
+    let tokens = shell_tokens(command);
+    let start = tokens.iter().position(|token| {
+        matches!(
+            command_base(token),
+            "cat" | "sed" | "head" | "tail" | "grep" | "rg" | "ls"
+        )
+    })?;
+    let kind = match command_base(&tokens[start]) {
+        "cat" => "cat",
+        "sed" => "sed",
+        "head" => "head",
+        "tail" => "tail",
+        "grep" => "grep",
+        "rg" => "rg",
+        "ls" => "ls",
+        _ => return None,
+    };
+    let mut end = tokens.len();
+    for (offset, token) in tokens.iter().enumerate().skip(start + 1) {
+        if matches!(token.as_str(), "|" | "&&" | "||" | ";") {
+            end = offset;
+            break;
+        }
+    }
+    let args = &tokens[start + 1..end];
+    match kind {
+        "sed" => parse_sed(args),
+        "head" => parse_head_tail("head", args),
+        "tail" => parse_head_tail("tail", args),
+        "cat" => parse_path_command("cat", args, false),
+        "ls" => parse_path_command("ls", args, true),
+        "grep" | "rg" => parse_grep(kind, args),
+        _ => None,
+    }
+}
+
+fn command_base(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
+fn shell_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            ch if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn parse_sed(args: &[String]) -> Option<Inspection> {
+    if !args.iter().any(|arg| arg == "-n") {
+        return None;
+    }
+    let mut range = None;
+    let mut target = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-n" || arg == "--" {
+            index += 1;
+            continue;
+        }
+        if arg == "-e" {
+            index += 1;
+            if index < args.len() {
+                if let Some(parsed) = sed_range(&args[index]) {
+                    range = Some(parsed);
+                }
+            }
+            index += 1;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        if range.is_none() {
+            if let Some(parsed) = sed_range(arg) {
+                range = Some(parsed);
+                index += 1;
+                continue;
+            }
+        }
+        target = Some(arg.clone());
+        index += 1;
+    }
+    Some(Inspection {
+        kind: "sed",
+        target: target?,
+        range,
+    })
+}
+
+fn sed_range(token: &str) -> Option<String> {
+    let body = token.strip_suffix('p')?;
+    if body.is_empty() {
+        return None;
+    }
+    let numeric = body
+        .split(',')
+        .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()));
+    if numeric {
+        Some(token.to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_head_tail(kind: &'static str, args: &[String]) -> Option<Inspection> {
+    let mut count = None;
+    let mut target = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "-n" {
+            index += 1;
+            if index < args.len() {
+                count = Some(args[index].clone());
+            }
+        } else if let Some(rest) = arg.strip_prefix("-n") {
+            if !rest.is_empty() {
+                count = Some(rest.to_string());
+            }
+        } else if let Some(rest) = arg.strip_prefix('-') {
+            if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit() || ch == '+') {
+                count = Some(rest.to_string());
+            }
+        } else if arg != "--" {
+            target = Some(arg.clone());
+        }
+        index += 1;
+    }
+    let range = count.map(|value| head_tail_range(kind, &value));
+    Some(Inspection {
+        kind,
+        target: target?,
+        range,
+    })
+}
+
+fn head_tail_range(kind: &str, count: &str) -> String {
+    if kind == "head" {
+        format!("1-{}", count.trim_start_matches('+'))
+    } else if let Some(rest) = count.strip_prefix('+') {
+        format!("{rest}-end")
+    } else {
+        format!("last-{count}")
+    }
+}
+
+fn parse_path_command(
+    kind: &'static str,
+    args: &[String],
+    allow_empty: bool,
+) -> Option<Inspection> {
+    let paths: Vec<&str> = args
+        .iter()
+        .filter(|arg| arg.as_str() != "--" && !arg.starts_with('-'))
+        .map(String::as_str)
+        .collect();
+    let target = if paths.is_empty() {
+        if allow_empty {
+            "."
+        } else {
+            return None;
+        }
+    } else if paths.len() == 1 {
+        paths[0]
+    } else {
+        return Some(Inspection {
+            kind,
+            target: paths.join(","),
+            range: None,
+        });
+    };
+    Some(Inspection {
+        kind,
+        target: target.to_string(),
+        range: None,
+    })
+}
+
+fn parse_grep(kind: &'static str, args: &[String]) -> Option<Inspection> {
+    let mut positionals = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            positionals.extend(args[index + 1..].iter().cloned());
+            break;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            if matches!(
+                arg.as_str(),
+                "-e" | "-f" | "-m" | "-A" | "-B" | "-C" | "-g" | "--glob"
+            ) {
+                index += 1;
+                if arg == "-e" {
+                    if let Some(pattern) = args.get(index) {
+                        positionals.insert(0, pattern.clone());
+                    }
+                }
+            }
+            index += 1;
+            continue;
+        }
+        positionals.push(arg.clone());
+        index += 1;
+    }
+    if positionals.is_empty() {
+        return None;
+    }
+    let (pattern, target) = if positionals.len() == 1 {
+        let only = &positionals[0];
+        if looks_like_path(only) {
+            (None, only.clone())
+        } else {
+            (Some(only.clone()), ".".to_string())
+        }
+    } else {
+        let target = positionals.last().cloned().unwrap_or_default();
+        let pattern = positionals[..positionals.len() - 1].join(" ");
+        (Some(pattern), target)
+    };
+    Some(Inspection {
+        kind,
+        target,
+        range: pattern.map(|text| format!("/{text}/")),
+    })
+}
+
+fn looks_like_path(token: &str) -> bool {
+    token.contains('/') || token.contains('.') || token == "." || token == ".."
 }
 
 pub fn redact(input: &str) -> String {
@@ -172,6 +819,10 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn message_text(msg: &Value) -> Option<String> {
     match msg.get("content")? {
         Value::String(text) => Some(text.clone()),
@@ -211,14 +862,284 @@ mod tests {
 
     #[test]
     fn render_stays_under_the_cap() {
-        let mut state = RollingState::default();
-        state.goal = "g".repeat(20_000);
-        state.plan = "p".repeat(20_000);
+        let mut state = RollingState {
+            goal: "g".repeat(20_000),
+            plan: "p".repeat(20_000),
+            ..RollingState::default()
+        };
         for i in 0..30 {
             state.recent.push(format!("tool-{i} {}", "x".repeat(500)));
         }
         let rendered = state.render(32 * 1024);
         assert!(rendered.len() <= 32 * 1024, "{}", rendered.len());
         assert!(serde_json::from_str::<Value>(&rendered).is_ok() || rendered.len() == 32 * 1024);
+    }
+
+    #[test]
+    fn observe_pins_the_goal_and_read_only_constraint() {
+        let mut state = RollingState::default();
+        let body = json!({
+            "messages": [{
+                "role": "user",
+                "content": "Read-only audit of the UI modules. Do not modify files."
+            }]
+        })
+        .to_string();
+        state.observe(&body);
+        let rendered = state.render(4096);
+        let value: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(value["pinned"]["task"], "read-only");
+        assert!(value["pinned"]["objective"]
+            .as_str()
+            .unwrap()
+            .contains("Read-only audit"));
+        let constraints = value["pinned"]["constraints"].as_array().unwrap();
+        assert!(constraints
+            .iter()
+            .any(|item| item.as_str().unwrap().contains("modify")));
+    }
+
+    #[test]
+    fn parallel_reads_are_one_discovery_step() {
+        let calls: Vec<Value> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": format!(r#"{{"path":"src/{name}.rs"}}"#)
+                    }
+                })
+            })
+            .collect();
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "audit sibling UI modules"},
+                {"role": "assistant", "content": null, "tool_calls": calls}
+            ]
+        })
+        .to_string();
+        let mut state = RollingState::default();
+        state.observe(&body);
+        let rendered = state.render(4096);
+        let value: Value = serde_json::from_str(&rendered).unwrap();
+        let recent = value["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 1, "parallel calls must be one step");
+        let line = recent[0].as_str().unwrap();
+        assert!(line.starts_with("parallel-read 3:"), "{line}");
+        assert!(line.contains("src/a.rs"));
+        assert!(line.contains("src/c.rs"));
+    }
+
+    #[test]
+    fn truncation_keeps_the_pinned_goal_and_newest_turns() {
+        let mut messages = vec![json!({
+            "role": "user",
+            "content": "PINNED-GOAL: read-only audit of sibling modules."
+        })];
+        for i in 0..30 {
+            messages.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "type": "function",
+                    "function": {
+                        "name": "read",
+                        "arguments": format!(r#"{{"path":"src/file-{i:02}.rs"}}"#)
+                    }
+                }]
+            }));
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("t{i}"),
+                "content": "ok"
+            }));
+        }
+        let body = json!({"messages": messages}).to_string();
+        let mut state = RollingState::default();
+        state.observe(&body);
+        let cap = 700;
+        let rendered = state.render(cap);
+        assert!(rendered.len() <= cap, "{}", rendered.len());
+        assert!(rendered.starts_with("{\"pinned\":"));
+        let value: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(
+            value["pinned"]["objective"],
+            "PINNED-GOAL: read-only audit of sibling modules."
+        );
+        assert_eq!(value["pinned"]["task"], "read-only");
+        let recent = value["recent"].as_array().unwrap();
+        assert!(recent.len() < 30, "middle history was not trimmed");
+        assert!(recent
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("file-29")));
+        assert!(recent
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("file-28")));
+        assert!(!rendered.contains("file-00"));
+    }
+
+    #[test]
+    fn proxy_notes_do_not_replace_the_plan_or_goal() {
+        let mut state = RollingState::default();
+        state.observe(
+            &json!({"messages":[{"role":"user","content":"original request"}]}).to_string(),
+        );
+        state.observe(
+            &json!({"messages":[
+                {"role":"user","content":"original request"},
+                {"role":"user","content":"[jev] Pinned goal: original request. Return to it."}
+            ]})
+            .to_string(),
+        );
+        let value: Value = serde_json::from_str(&state.render(4096)).unwrap();
+        assert_eq!(value["pinned"]["objective"], "original request");
+        assert_eq!(value["plan"], "original request");
+    }
+
+    fn bash_message(command: &str) -> Value {
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": json!({"command": command}).to_string()
+                }
+            }]
+        })
+    }
+
+    fn edit_message() -> Value {
+        json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "arguments": "{\"path\":\"src/judge.rs\"}"
+                }
+            }]
+        })
+    }
+
+    fn observe_transcript(goal: &str, calls: &[Value]) -> Value {
+        let mut messages = vec![json!({"role": "user", "content": goal})];
+        messages.extend(calls.iter().cloned());
+        let mut state = RollingState::default();
+        state.observe(&json!({"messages": messages}).to_string());
+        serde_json::from_str(&state.render(8192)).unwrap()
+    }
+
+    #[test]
+    fn bash_inspection_records_file_and_range_and_flags_repeats() {
+        let value = observe_transcript(
+            "Implement the judge gate.",
+            &[
+                bash_message("sed -n '120,180p' src/state.rs"),
+                bash_message("cat src/judge.rs"),
+                bash_message("grep -n 'advisory_signal' src/judge.rs"),
+                bash_message("sed -n '120,180p' src/state.rs"),
+            ],
+        );
+        let recent: Vec<&str> = value["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert_eq!(recent[0], "bash sed src/state.rs:120,180p");
+        assert_eq!(recent[1], "bash cat src/judge.rs");
+        assert_eq!(recent[2], "bash grep src/judge.rs:/advisory_signal/");
+        assert_eq!(recent[3], "bash sed src/state.rs:120,180p repeated");
+        let signals = value["signals"].as_array().unwrap();
+        assert!(signals.iter().any(|signal| {
+            signal.as_str().unwrap() == "repeated-read sed src/state.rs:120,180p"
+        }));
+    }
+
+    #[test]
+    fn head_tail_and_rg_keep_a_range_hint() {
+        let value = observe_transcript(
+            "Implement the sse badge field.",
+            &[
+                bash_message("head -n 40 src/sse.rs"),
+                bash_message("tail -n +12 src/http.rs"),
+                bash_message("rg -n tui_field src/sse.rs"),
+                bash_message("ls src"),
+            ],
+        );
+        let recent: Vec<&str> = value["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| line.as_str().unwrap())
+            .collect();
+        assert_eq!(recent[0], "bash head src/sse.rs:1-40");
+        assert_eq!(recent[1], "bash tail src/http.rs:12-end");
+        assert_eq!(recent[2], "bash rg src/sse.rs:/tui_field/");
+        assert_eq!(recent[3], "bash ls src");
+    }
+
+    #[test]
+    fn implementation_read_only_streak_asks_for_an_edit() {
+        let mut reads = Vec::new();
+        for index in 0..15 {
+            reads.push(bash_message(&format!("sed -n '1,20p' src/file-{index}.rs")));
+        }
+        let value = observe_transcript("Implement the compaction policy.", &reads);
+        let signals = value["signals"].as_array().unwrap();
+        assert!(
+            signals.iter().any(|signal| {
+                signal.as_str().unwrap().starts_with("read-only-streak 15:")
+                    && signal.as_str().unwrap().contains("begin editing")
+            }),
+            "missing streak signal: {signals:?}"
+        );
+
+        let early: Vec<_> = (0..14)
+            .map(|index| bash_message(&format!("cat src/early-{index}.rs")))
+            .collect();
+        let early = observe_transcript("Implement the compaction policy.", &early);
+        assert!(early["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|signal| { !signal.as_str().unwrap().starts_with("read-only-streak ") }));
+    }
+
+    #[test]
+    fn read_only_audit_does_not_emit_a_streak_signal() {
+        let reads: Vec<_> = (0..20)
+            .map(|index| bash_message(&format!("cat src/audit-{index}.rs")))
+            .collect();
+        let value = observe_transcript("Read-only audit of the session export.", &reads);
+        assert_eq!(value["pinned"]["task"], "read-only");
+        assert!(value["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|signal| { !signal.as_str().unwrap().starts_with("read-only-streak ") }));
+    }
+
+    #[test]
+    fn an_edit_resets_the_read_only_streak() {
+        let mut calls = Vec::new();
+        for index in 0..10 {
+            calls.push(bash_message(&format!("cat src/before-{index}.rs")));
+        }
+        calls.push(edit_message());
+        for index in 0..10 {
+            calls.push(bash_message(&format!("cat src/after-{index}.rs")));
+        }
+        let value = observe_transcript("Implement the state tracker.", &calls);
+        assert!(value["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|signal| { !signal.as_str().unwrap().starts_with("read-only-streak ") }));
     }
 }

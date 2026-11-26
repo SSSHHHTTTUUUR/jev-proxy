@@ -22,14 +22,15 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::json;
+use tokio::sync::oneshot;
 
-use crate::config::{Mode, Settings};
+use crate::config::{Mode, Settings, TuiField, TuiNotice};
 use crate::egress::Egress;
 use crate::enforce::local_enforce;
-use crate::judge::{self, Verdict};
+use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
 use crate::route::map_upstream;
 use crate::splice::splice_note;
-use crate::sse::{self, family};
+use crate::sse::{self, family, Family, Notice};
 use crate::state::{redact, RollingState};
 use crate::MAX_BODY;
 
@@ -43,7 +44,8 @@ struct Inner {
     egress: Egress,
     state: Mutex<RollingState>,
     pending_note: Mutex<Option<String>>,
-    pending_stop: Mutex<bool>,
+    pending_enforce: Mutex<Option<&'static str>>,
+    advisory: Mutex<AdvisoryGate>,
     busy: AtomicBool,
     log: Mutex<Option<std::fs::File>>,
 }
@@ -60,13 +62,16 @@ impl ProxyApp {
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
         let egress = Egress::new(&settings.upstream_proxy)?;
         let log = open_log(&settings.verdicts_path);
+        let mut state = RollingState::default();
+        state.set_read_only_streak_turns(settings.read_only_streak_turns);
         Ok(Self {
             inner: Arc::new(Inner {
                 settings,
                 egress,
-                state: Mutex::new(RollingState::default()),
+                state: Mutex::new(state),
                 pending_note: Mutex::new(None),
-                pending_stop: Mutex::new(false),
+                pending_enforce: Mutex::new(None),
+                advisory: Mutex::new(AdvisoryGate::default()),
                 busy: AtomicBool::new(false),
                 log: Mutex::new(log),
             }),
@@ -90,7 +95,7 @@ impl ProxyApp {
     }
 
     pub fn seed_stop(&self) {
-        *lock(&self.inner.pending_stop) = true;
+        *lock(&self.inner.pending_enforce) = Some("premature");
     }
 }
 
@@ -134,10 +139,13 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
         let mut state = lock(&app.inner.state);
         state.observe(&body_text);
     }
-    let prior_stop =
-        checkpoint && app.inner.settings.mode == Mode::Enforce && *lock(&app.inner.pending_stop);
+    let pending = if checkpoint && app.inner.settings.mode == Mode::Enforce {
+        *lock(&app.inner.pending_enforce)
+    } else {
+        None
+    };
     let hit = if checkpoint {
-        local_enforce(&body_text, app.inner.settings.loop_repeat, prior_stop)
+        local_enforce(&body_text, app.inner.settings.loop_repeat, pending)
     } else {
         None
     };
@@ -146,18 +154,50 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
     }
     if app.inner.settings.mode == Mode::Enforce {
         if let Some(hit) = hit {
-            *lock(&app.inner.pending_stop) = false;
+            *lock(&app.inner.pending_enforce) = None;
             let detail = redact(&hit.detail);
-            app.inner.log_line(
-                checkpoint_name(&body_text),
-                "stop",
-                0.0,
-                "local",
-                &[hit.kind.to_string()],
-                &detail,
+            let (signals, tools) = {
+                let state = lock(&app.inner.state);
+                (state.signals(), state.recent_tools(2))
+            };
+            app.inner.log_verdict(VerdictLog {
+                checkpoint: checkpoint_name(&body_text),
+                raw_action: "local",
+                dominant_signal: hit.kind,
+                action: EffectiveAction::Enforce.as_str(),
+                max_noul: 0.0,
+                loop_noul: 0.0,
+                drift_noul: 0.0,
+                premature_noul: 0.0,
+                source: "local",
+                signals: &signals,
+                tools: &tools,
+                detail: &detail,
+            });
+            let text_reason = format!("{}: {}", hit.kind, detail);
+            let notice = Notice {
+                action: "enforce",
+                raw_action: "local".to_string(),
+                loop_noul: 0.0,
+                drift_noul: 0.0,
+                premature_noul: 0.0,
+                reason: Some(text_reason),
+            };
+            let header = notice.badge();
+            let text = format!("{header}\n\n{}", sse::correction(hit.kind, &detail));
+            // The replacement body is the worker's next assistant message, so
+            // it stays in content. Mirror the header into reasoning only when
+            // the user forced that field. `auto` must not also copy it there:
+            // visual badges already use reasoning, and a second copy would
+            // duplicate the synthetic turn.
+            let reasoning =
+                (app.inner.settings.tui_field == TuiField::Reasoning).then(|| header.clone());
+            return sse::synthetic(
+                family(&path),
+                &text,
+                reasoning.as_deref(),
+                sse::wants_stream(&body),
             );
-            let text = sse::correction(hit.kind, &detail);
-            return sse::synthetic(family(&path), &text, sse::wants_stream(&body));
         }
     }
 
@@ -179,12 +219,28 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
         }
     }
 
-    // The judge shares the worker's proxy and must not delay the stream,
-    // including when that proxy is already refusing the worker hop.
-    if checkpoint {
-        spawn_judge(&app, checkpoint_name(&body_text));
-    }
-    match forward_request(&app, method, &path, &headers, forward).await {
+    // The judge shares the worker's proxy and must not delay ordinary chunks.
+    // A chat SSE response waits for it only at the finish/DONE boundary so the
+    // badge can be inserted while the stream is still valid.
+    let notice_rx = if checkpoint {
+        let wants_badge = sse::wants_stream(&body)
+            && family(&path) == Family::Chat
+            && app.inner.settings.tui_notice != TuiNotice::Off;
+        spawn_judge(&app, checkpoint_name(&body_text), wants_badge)
+    } else {
+        None
+    };
+    match forward_request(
+        &app,
+        method,
+        &path,
+        &headers,
+        forward,
+        notice_rx,
+        app.inner.settings.tui_field,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(err) => plain(
             StatusCode::BAD_GATEWAY,
@@ -199,6 +255,8 @@ async fn forward_request(
     path: &str,
     headers: &HeaderMap,
     body: Bytes,
+    notice_rx: Option<oneshot::Receiver<Option<Notice>>>,
+    tui_field: TuiField,
 ) -> anyhow::Result<axum::response::Response> {
     let url = map_upstream(&app.inner.settings.worker_origin, path);
     let mut builder = app.inner.egress.client().request(method, &url);
@@ -218,6 +276,10 @@ async fn forward_request(
     let stream = upstream.bytes_stream().map(|chunk| {
         chunk.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })
     });
+    let body = match notice_rx {
+        Some(receiver) => Body::from_stream(sse::with_notice(stream, receiver, tui_field)),
+        None => Body::from_stream(stream),
+    };
     let mut response = axum::response::Response::builder().status(status);
     if let Some(headers) = response.headers_mut() {
         for (name, value) in upstream_headers.iter() {
@@ -226,49 +288,148 @@ async fn forward_request(
             }
         }
     }
-    Ok(response.body(Body::from_stream(stream))?)
+    Ok(response.body(body)?)
 }
 
-fn spawn_judge(app: &ProxyApp, checkpoint: &'static str) {
+fn spawn_judge(
+    app: &ProxyApp,
+    checkpoint: &'static str,
+    wants_badge: bool,
+) -> Option<oneshot::Receiver<Option<Notice>>> {
     if app
         .inner
         .busy
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return;
+        return None;
     }
-    let snapshot = lock(&app.inner.state).render(app.inner.settings.state_cap_bytes);
-    let signals = lock(&app.inner.state).signals();
+    let (snapshot, signals, tools) = {
+        let state = lock(&app.inner.state);
+        (
+            state.render(app.inner.settings.state_cap_bytes),
+            state.signals(),
+            state.recent_tools(2),
+        )
+    };
+    let (badge_tx, badge_rx) = if wants_badge {
+        let (tx, rx) = oneshot::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
     let inner = Arc::clone(&app.inner);
     let checkpoint = checkpoint.to_string();
     tokio::spawn(async move {
         let _guard = BusyGuard(&inner.busy);
         let verdict = judge::decide(&inner.egress, &inner.settings, &snapshot).await;
-        inner.log_line(
-            &checkpoint,
-            &verdict.action,
-            verdict.max_noul,
-            "jev",
-            &signals,
-            &verdict.detail,
-        );
-        apply_verdict(&inner, verdict);
+        let action = apply_verdict(&inner, &verdict);
+        inner.log_verdict(VerdictLog {
+            checkpoint: &checkpoint,
+            raw_action: &verdict.action,
+            dominant_signal: verdict.dominant_signal,
+            action: action.as_str(),
+            max_noul: verdict.max_noul,
+            loop_noul: verdict.loop_noul,
+            drift_noul: verdict.drift_noul,
+            premature_noul: verdict.premature_noul,
+            source: "jev",
+            signals: &signals,
+            tools: &tools,
+            detail: &verdict.detail,
+        });
+        if let Some(tx) = badge_tx {
+            let _ = tx.send(notice_for(&inner.settings, &verdict, action));
+        }
     });
+    badge_rx
 }
 
-fn apply_verdict(inner: &Inner, verdict: Verdict) {
+fn notice_for(settings: &Settings, verdict: &Verdict, action: EffectiveAction) -> Option<Notice> {
+    if verdict.unavailable {
+        return None;
+    }
+    let emit = match settings.tui_notice {
+        TuiNotice::Off => false,
+        TuiNotice::All => true,
+        TuiNotice::Stop => {
+            action != EffectiveAction::Continue
+                || (verdict.action == "stop" && above_signal_floor(settings, verdict))
+        }
+    };
+    if !emit {
+        return None;
+    }
+    let reason = match action {
+        EffectiveAction::Continue => None,
+        EffectiveAction::Advisory => Some(if verdict.dominant_signal == "none" {
+            "advisory".to_string()
+        } else {
+            verdict.dominant_signal.to_string()
+        }),
+        EffectiveAction::Enforce => Some(
+            verdict
+                .hard_reason(settings.stop_noul, settings.loop_noul, false)
+                .unwrap_or(verdict.dominant_signal)
+                .to_string(),
+        ),
+    };
+    Some(Notice {
+        action: action.as_str(),
+        raw_action: verdict.action.clone(),
+        loop_noul: verdict.loop_noul,
+        drift_noul: verdict.drift_noul,
+        premature_noul: verdict.premature_noul,
+        reason,
+    })
+}
+
+fn above_signal_floor(settings: &Settings, verdict: &Verdict) -> bool {
+    match verdict.dominant_signal {
+        "premature" => verdict.premature_noul >= settings.stop_noul,
+        "loop" => verdict.loop_noul >= settings.loop_noul,
+        "drift" => verdict.drift_noul >= settings.drift_noul,
+        _ => false,
+    }
+}
+
+fn apply_verdict(inner: &Inner, verdict: &Verdict) -> EffectiveAction {
     match inner.settings.mode {
-        Mode::Advisory if !verdict.unavailable && verdict.action != "continue" => {
+        Mode::Shadow => EffectiveAction::Continue,
+        Mode::Advisory => {
+            let settings = &inner.settings;
+            let signal = verdict.advisory_signal(
+                settings.stop_noul,
+                settings.loop_noul,
+                settings.drift_noul,
+            );
+            let allowed = lock(&inner.advisory).allow(signal, settings.advisory_cooldown_turns);
+            if !allowed {
+                return EffectiveAction::Continue;
+            }
+            let Some(signal) = signal else {
+                return EffectiveAction::Continue;
+            };
+            let goal = lock(&inner.state).goal_hint(360);
+            let note = verdict.advisory_note(signal, &goal);
             let mut slot = lock(&inner.pending_note);
             if slot.is_none() {
-                *slot = Some(verdict.note());
+                *slot = Some(note);
             }
+            EffectiveAction::Advisory
         }
-        Mode::Enforce if verdict.confident_stop(inner.settings.stop_noul) => {
-            *lock(&inner.pending_stop) = true;
+        Mode::Enforce => {
+            // Local checks run before this point, so a locally confirmed loop
+            // has already been replaced. Jev alone cannot enforce a loop, and
+            // drift never becomes a hard action.
+            let hard =
+                verdict.hard_reason(inner.settings.stop_noul, inner.settings.loop_noul, false);
+            let Some(reason) = hard else {
+                return EffectiveAction::Continue;
+            };
+            *lock(&inner.pending_enforce) = Some(reason);
+            EffectiveAction::Enforce
         }
-        _ => {}
     }
 }
 
@@ -334,27 +495,25 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Inner {
-    fn log_line(
-        &self,
-        checkpoint: &str,
-        action: &str,
-        max_noul: f64,
-        source: &str,
-        signals: &[String],
-        detail: &str,
-    ) {
+    fn log_verdict(&self, record: VerdictLog<'_>) {
         let line = LogLine {
             ts_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
             mode: self.settings.mode.to_string(),
-            checkpoint,
-            action,
-            max_noul,
-            source,
-            signals,
-            detail: &redact(detail),
+            checkpoint: record.checkpoint,
+            raw_action: record.raw_action,
+            dominant_signal: record.dominant_signal,
+            action: record.action,
+            max_noul: record.max_noul,
+            loop_noul: record.loop_noul,
+            drift_noul: record.drift_noul,
+            premature_noul: record.premature_noul,
+            source: record.source,
+            signals: record.signals,
+            tools: record.tools,
+            detail: &redact(record.detail),
         };
         let Ok(text) = serde_json::to_string(&line) else {
             return;
@@ -367,15 +526,36 @@ impl Inner {
     }
 }
 
+struct VerdictLog<'a> {
+    checkpoint: &'a str,
+    raw_action: &'a str,
+    dominant_signal: &'a str,
+    action: &'a str,
+    max_noul: f64,
+    loop_noul: f64,
+    drift_noul: f64,
+    premature_noul: f64,
+    source: &'a str,
+    signals: &'a [String],
+    tools: &'a [String],
+    detail: &'a str,
+}
+
 #[derive(Serialize)]
 struct LogLine<'a> {
     ts_ms: u64,
     mode: String,
     checkpoint: &'a str,
+    raw_action: &'a str,
+    dominant_signal: &'a str,
     action: &'a str,
     max_noul: f64,
+    loop_noul: f64,
+    drift_noul: f64,
+    premature_noul: f64,
     source: &'a str,
     signals: &'a [String],
+    tools: &'a [String],
     detail: &'a str,
 }
 

@@ -5,8 +5,9 @@
 # mode:
 #   shadow   — forward worker traffic unchanged and log verdicts (default)
 #   advisory — append a short supervisor note at the tail of the next turn
-#   enforce  — replace a turn that is looping, policy-violating, or a
-#              confident premature stop with a synthetic correction
+#   enforce  — replace a turn with a synthetic correction only for a
+#              confident premature stop or a locally confirmed loop; drift is
+#              advisory only and never replaces a turn
 
 mode = "shadow"
 
@@ -27,13 +28,49 @@ model = "typesafe/jev-1.14"
 # Rolling supervisor state sent to Jev. The worker transcript is not.
 state_cap_bytes = 32768
 
-# Consecutive identical tool name+args that count as a loop.
+# Consecutive identical tool batches that count as a loop. A parallel batch
+# of distinct calls is one step, not a loop.
 loop_repeat = 3
 
 judge_timeout_secs = 20
 
-# enforce applies a previous Jev "stop" only when the highest noul is at least this.
+# Enforce a judge "stop" for premature completion only at or above this noul.
+# Drift never reaches enforce.
 stop_noul = 0.7
+
+# A judge "stop" with loop at or above this noul needs local repeated tool
+# calls (loop_repeat) before it can replace a turn.
+loop_noul = 0.75
+
+# In advisory mode, drift at or above this noul can inject one pinned-goal
+# reminder. It is one-shot per drift episode and never triggers enforce.
+# Raw advise uses the same floors as raw stop. A signal under its floor
+# stays continue and does not consume the advisory cooldown.
+drift_noul = 0.80
+
+# Judged checkpoints that must pass between two advisory notes.
+advisory_cooldown_turns = 10
+
+# Consecutive read-only tool turns on an implementation task before the
+# supervisor state tells the worker to start editing. Read-only audits
+# do not count. A turn with edit or write resets the streak.
+read_only_streak_turns = 15
+
+# Inline verdict badge in the worker's own SSE stream. dsh-tui renders it
+# without any plugin or patch:
+#   off  — never inject; the byte stream stays untouched
+#   stop — when Jev intervenes (advisory/enforce), or when its raw choice is
+#          "stop" and the dominant signal reached its threshold (default)
+#   all  — every answered checkpoint, including "continue"
+tui_notice = "stop"
+
+# Where the visual badge is delivered:
+#   auto      — reasoning_content for shadow, continue, and advisory badges
+#               (default). delta.content is used only by a synthetic enforce
+#               replacement, so the badge stays out of the next worker prompt.
+#   reasoning — always delta.reasoning_content (collapsible thinking block)
+#   content   — always delta.content (main chat transcript)
+tui_field = "auto"
 
 # Uncomment to override. Default is $XDG_STATE_HOME/jev-proxy/verdicts.jsonl
 # or ~/.local/state/jev-proxy/verdicts.jsonl.
