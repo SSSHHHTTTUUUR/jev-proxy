@@ -400,7 +400,133 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+/// `jev_consult`: one typed question on the Decisions API. `choice` picks
+/// one of the worker's options, `score` returns a 0..=1 noul, `boolean`
+/// answers true or false. Any transport or parse failure is a short `Err`
+/// and the route fails open.
+pub async fn ask_consult(
+    egress: &Egress,
+    settings: &Settings,
+    question: &str,
+    kind: &str,
+    options: &[String],
+    context: &str,
+    timeout: std::time::Duration,
+) -> Result<(Value, String), String> {
+    let clipped_options = options
+        .iter()
+        .map(|option| clip(option, 200))
+        .take(12)
+        .collect::<Vec<_>>();
+    let state = json!({
+        "kind": "consult",
+        "question": clip(question, 4000),
+        "options": clipped_options,
+        "context": clip(context, 2000),
+    });
+    let question_spec = match kind {
+        "choice" => {
+            let mut criteria = serde_json::Map::new();
+            for option in &clipped_options {
+                criteria.insert(
+                    option.clone(),
+                    json!("Choose this option when it best answers the question under the stated context."),
+                );
+            }
+            json!({
+                "type": "choice",
+                "instructions": "Pick the single best option for the worker's question given the context. Answer with exactly one of the option keys.",
+                "criteria": Value::Object(criteria),
+            })
+        }
+        "boolean" => json!({
+            "type": "choice",
+            "instructions": "Answer the worker's question with a boolean.",
+            "criteria": {
+                "true": "The question's answer is yes.",
+                "false": "The question's answer is no."
+            }
+        }),
+        _ => json!({
+            "type": "noul",
+            "instructions": "Score the worker's question on a continuous 0..=1 scale, where 1 fully agrees.",
+            "criteria": {
+                "true": "The statement or preference scores high.",
+                "false": "The statement or preference scores low."
+            }
+        }),
+    };
+    let payload = json!({
+        "model": settings.model,
+        "state": state,
+        "questions": {
+            "answer": question_spec
+        }
+    });
+    let request = egress
+        .client()
+        .post(&settings.decisions_url)
+        .bearer_auth(&settings.router_key)
+        .json(&payload);
+    let result = tokio::time::timeout(timeout, async {
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        if !status.is_success() {
+            anyhow::bail!("judge HTTP {status}");
+        }
+        Ok::<String, anyhow::Error>(text)
+    })
+    .await;
+    match result {
+        Ok(Ok(text)) => parse_consult(&text, kind, &clipped_options),
+        Ok(Err(err)) => Err(clip(&err.to_string(), 160)),
+        Err(_) => Err("timeout".to_string()),
+    }
+}
 
+fn parse_consult(body: &str, kind: &str, options: &[String]) -> Result<(Value, String), String> {
+    let value: Value =
+        serde_json::from_str(body).map_err(|_| "the consult response was not JSON".to_string())?;
+    let answer = value
+        .pointer("/answers/answer")
+        .ok_or_else(|| "the consult response carries no answer".to_string())?;
+    let reason = answer
+        .get("reason")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    match kind {
+        "boolean" => {
+            let choice = answer
+                .get("choice")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            match choice {
+                "true" => Ok((Value::Bool(true), reason)),
+                "false" => Ok((Value::Bool(false), reason)),
+                other => Err(format!("unexpected boolean choice {other:?}")),
+            }
+        }
+        "score" => match answer.get("noul").and_then(|item| item.as_f64()) {
+            Some(score) if (0.0..=1.0).contains(&score) => Ok((json!(score), reason)),
+            _ => Err("no noul score in the consult response".to_string()),
+        },
+        _ => {
+            let choice = answer
+                .get("choice")
+                .and_then(|item| item.as_str())
+                .unwrap_or("");
+            if choice.is_empty() {
+                return Err("the consult response has no choice".to_string());
+            }
+            if !options.is_empty() && !options.iter().any(|option| option == choice) {
+                return Err("the consult response chose an unknown option".to_string());
+            }
+            Ok((Value::String(choice.to_string()), reason))
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -508,4 +634,57 @@ mod tests {
         assert_eq!(verdict.advisory_signal(0.0, 0.0, 0.0), None);
     }
 
+    #[test]
+    fn consult_parses_choice_score_and_boolean() {
+        let options = vec!["refactor the module".to_string(), "rewrite it".to_string()];
+        let choice = parse_consult(
+            r#"{"answers":{"answer":{"type":"choice","choice":"refactor the module","reason":"smaller risk"}}}"#,
+            "choice",
+            &options,
+        )
+        .unwrap();
+        assert_eq!(choice.0, json!("refactor the module"));
+        assert_eq!(choice.1, "smaller risk");
+        let unknown = parse_consult(
+            r#"{"answers":{"answer":{"choice":"delete everything"}}}"#,
+            "choice",
+            &options,
+        );
+        assert!(unknown.is_err());
+
+        let score = parse_consult(
+            r#"{"answers":{"answer":{"type":"noul","noul":0.7,"reason":"mostly"}}}"#,
+            "score",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(score.0, json!(0.7));
+        let out_of_range = parse_consult(
+            r#"{"answers":{"answer":{"type":"noul","noul":1.7}}}"#,
+            "score",
+            &[],
+        );
+        assert!(out_of_range.is_err());
+
+        let yes = parse_consult(
+            r#"{"answers":{"answer":{"type":"choice","choice":"true","reason":"agreed"}}}"#,
+            "boolean",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(yes.0, json!(true));
+        let no = parse_consult(
+            r#"{"answers":{"answer":{"choice":"false"}}}"#,
+            "boolean",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(no.0, json!(false));
+        let garbage = parse_consult(
+            r#"{"answers":{"answer":{"choice":"maybe"}}}"#,
+            "boolean",
+            &[],
+        );
+        assert!(garbage.is_err());
+    }
 }

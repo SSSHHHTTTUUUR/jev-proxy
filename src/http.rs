@@ -26,7 +26,9 @@ use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
 use crate::audit::{self, AuditReport};
-use crate::config::{BashRead, GuardFallback, Mode, ModelPin, Settings, TuiField, TuiNotice};
+use crate::config::{
+    BashRead, GuardFallback, Mode, ModelPin, Settings, TuiField, TuiNotice, WorkflowMode,
+};
 use crate::egress::Egress;
 use crate::enforce::local_enforce;
 use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
@@ -36,6 +38,7 @@ use crate::splice::splice_note;
 use crate::sse::{self, family, Family, Notice};
 use crate::state::{is_approval_goal, redact, RollingState};
 use crate::steer::{self, ProgressStep};
+use crate::workflow::{self, AcceptReport};
 use crate::MAX_BODY;
 
 #[derive(Clone)]
@@ -123,6 +126,21 @@ impl ProxyApp {
             .route("/jev/check", post(jev_check))
             .route("/jev/finish", post(jev_finish))
             .route("/jev/audit", post(jev_audit))
+            .route("/jev/pre-execute", post(jev_pre_execute))
+            .route("/jev/triage", post(jev_triage))
+            .route("/jev/requirements", post(jev_requirements))
+            .route("/jev/plan", post(jev_plan))
+            .route("/jev/plan-review", post(jev_plan))
+            .route("/jev/course-check", post(jev_course_check))
+            .route("/jev/reaim", post(jev_reaim))
+            .route("/jev/consult", post(jev_consult))
+            .route("/jev/review", post(jev_review))
+            .route("/jev/text-review", post(jev_text_review))
+            .route("/jev/anti-slop", post(jev_anti_slop))
+            .route("/jev/post-execute", post(jev_post_execute))
+            .route("/jev/accept", post(jev_accept))
+            .route("/jev/acceptance", post(jev_accept))
+            .route("/jev/control", post(jev_control))
             .fallback(proxy)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
             .with_state(self.clone())
@@ -273,9 +291,14 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
     // badge can be inserted while the stream is still valid. A dirty enforce
     // or advisory turn buffers that response so a premature stop can be
     // replaced or reported before the client treats it as done.
-    let gate = checkpoint && (completion_gate_armed(&app) || audit_gate_armed(&app));
+    // `per_turn_judge = false` (the default) skips the background judge
+    // entirely: ordinary turns stream straight through with zero added
+    // latency and no drift/loop/premature noise, while the local
+    // deterministic checks and the workflow/audit gates above stay armed.
+    let gate = checkpoint
+        && (completion_gate_armed(&app) || audit_gate_armed(&app) || workflow_gate_armed(&app));
     let judge_before = app.inner.judge_seq.load(Ordering::SeqCst);
-    let notice_rx = if checkpoint {
+    let notice_rx = if checkpoint && app.inner.settings.per_turn_judge {
         let wants_badge = sse::wants_stream(&body)
             && family(&path) == Family::Chat
             && app.inner.settings.tui_notice != TuiNotice::Off;
@@ -1036,6 +1059,20 @@ fn audit_gate_armed(app: &ProxyApp) -> bool {
     state.ever_mutated && state.task_kind() != "read-only" && !is_approval_goal(state.goal_text())
 }
 
+fn workflow_gate_armed(app: &ProxyApp) -> bool {
+    if app.inner.settings.workflow_mode != WorkflowMode::Staged {
+        return false;
+    }
+    let state = lock(&app.inner.state);
+    let flow = &state.workflow;
+    !flow.bypass
+        && flow.stage == workflow::Stage::Execute
+        && flow.session_mutated
+        && !flow.accepted
+        && !flow.acceptance_closed
+        && state.task_kind() != "read-only"
+        && !is_approval_goal(state.goal_text())
+}
 
 fn completion_gate_armed(app: &ProxyApp) -> bool {
     if app.inner.settings.mode == Mode::Shadow {
@@ -1092,6 +1129,47 @@ async fn forward_gated(
     let text = String::from_utf8_lossy(&bytes);
     let (final_stop, has_tools) = classify_response(&text);
     let draft = assistant_draft(&text);
+    if final_stop
+        && !has_tools
+        && app.inner.settings.workflow_mode == crate::config::WorkflowMode::Staged
+    {
+        let instruction = {
+            let state = lock(&app.inner.state);
+            workflow::completion_instruction(&state, &app.inner.settings)
+        };
+        if let Some(instruction) = instruction {
+            log_hook(
+                app,
+                "workflow",
+                "acceptance",
+                "stop",
+                "premature",
+                "enforce",
+                "local",
+                &instruction,
+                "",
+                "",
+                0.0,
+                0.0,
+                1.0,
+            );
+            return Ok(sse::synthetic(
+                family(path),
+                &instruction,
+                Some("[jev: call jev_acceptance]"),
+                stream,
+            ));
+        }
+        if let Some(text) = lock(&app.inner.state).workflow.acceptance_warning.take() {
+            let rendered = format!("{text}\n\n{draft}");
+            return Ok(sse::synthetic(
+                family(path),
+                &rendered,
+                Some(text.as_str()),
+                stream,
+            ));
+        }
+    }
     if final_stop && !has_tools {
         let claim = {
             let state = lock(&app.inner.state);
@@ -1101,10 +1179,17 @@ async fn forward_gated(
             return Ok(deliver_audit(app, path, &report, stream));
         }
     }
-    wait_for_judge(&app.inner, judge_before).await;
-    let answered = app.inner.judge_seq.load(Ordering::SeqCst) > judge_before;
-    let verdict = if answered {
-        lock(&app.inner.last_verdict).as_ref().cloned()
+    // With `per_turn_judge = false` no background verdict exists, so there is
+    // nothing to wait for: the local gates above (workflow acceptance
+    // instruction, acceptance warning, claim pre-check) already ran.
+    let verdict = if app.inner.settings.per_turn_judge {
+        wait_for_judge(&app.inner, judge_before).await;
+        let answered = app.inner.judge_seq.load(Ordering::SeqCst) > judge_before;
+        if answered {
+            lock(&app.inner.last_verdict).as_ref().cloned()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -1389,6 +1474,10 @@ async fn jev_config(State(app): State<ProxyApp>) -> impl IntoResponse {
         "pre_exec_bash_read": app.inner.settings.pre_exec_bash_read.to_string(),
         "guard_fallback": app.inner.settings.guard_fallback.to_string(),
         "mode": app.inner.settings.mode.to_string(),
+        "workflow_mode": app.inner.settings.workflow_mode.to_string(),
+        "per_turn_judge": app.inner.settings.per_turn_judge,
+        "enable_consult_tool": app.inner.settings.enable_consult_tool,
+        "enable_doc_tools": app.inner.settings.enable_doc_tools,
     }))
 }
 
@@ -1814,33 +1903,887 @@ async fn jev_audit(State(app): State<ProxyApp>, Json(req): Json<AuditBody>) -> i
     Json(payload)
 }
 
+#[derive(Deserialize)]
+struct PreBody {
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    workspace: String,
+}
 
+async fn jev_pre_execute(
+    State(app): State<ProxyApp>,
+    Json(req): Json<PreBody>,
+) -> impl IntoResponse {
+    let gate = {
+        let mut state = lock(&app.inner.state);
+        if !req.workspace.is_empty() {
+            state.workflow.workspace = req.workspace.clone();
+        }
+        workflow::pre_execute(
+            &state.workflow,
+            &app.inner.settings,
+            &req.tool,
+            &req.command,
+        )
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "pre-execute",
+        gate.action,
+        "safety",
+        gate.action,
+        "local",
+        &gate.reason,
+        "",
+        &req.tool,
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({
+        "action": gate.action,
+        "reason": gate.reason,
+        "stage": lock(&app.inner.state).workflow.stage.as_str(),
+    }))
+}
 
+#[derive(Deserialize)]
+struct TriageBody {
+    #[serde(default)]
+    task_summary: String,
+    #[serde(default)]
+    proposed_path: String,
+    #[serde(default)]
+    workspace: String,
+}
 
+async fn jev_triage(
+    State(app): State<ProxyApp>,
+    Json(req): Json<TriageBody>,
+) -> axum::response::Response {
+    if req.task_summary.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "task_summary must not be empty").into_response();
+    }
+    if req.task_summary.len() > 4000 {
+        return (StatusCode::BAD_REQUEST, "task_summary exceeds 4000 bytes").into_response();
+    }
+    if !req.proposed_path.is_empty()
+        && !matches!(
+            req.proposed_path.as_str(),
+            "read_only" | "trivial" | "staged"
+        )
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "proposed_path must be read_only, trivial, or staged",
+        )
+            .into_response();
+    }
+    let pinned = {
+        let mut state = lock(&app.inner.state);
+        if !req.workspace.is_empty() {
+            state.workflow.workspace = req.workspace.clone();
+        }
+        if state.workflow.pinned_prompt.is_empty() {
+            state.workflow.pinned_prompt = clip_bytes(req.task_summary.trim(), 2000);
+        }
+        state.workflow.pinned_prompt.clone()
+    };
+    let judged = workflow::judge_triage(
+        &app.inner.egress,
+        &app.inner.settings,
+        &pinned,
+        &req.task_summary,
+        &req.proposed_path,
+    )
+    .await;
+    // A judge outage fails safe: staged keeps writes locked, and the
+    // requirements and plan routes fail the same way.
+    let (classification, feedback) = match judged {
+        Ok(pair) => pair,
+        Err(err) => (
+            "staged".to_string(),
+            format!("triage check unavailable ({err}); defaulting to staged so writes stay locked"),
+        ),
+    };
+    let stage = {
+        let mut state = lock(&app.inner.state);
+        workflow::note_triage(&mut state.workflow, &req.task_summary, &classification);
+        state.workflow.stage.as_str()
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "triage",
+        &classification,
+        "triage",
+        "allow",
+        "judge",
+        &feedback,
+        "",
+        "jev_triage",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({
+        "classification": classification,
+        "approved_path": classification,
+        "feedback": clip_bytes(&feedback, 2000),
+        "stage": stage,
+    }))
+    .into_response()
+}
 
+#[derive(Deserialize)]
+struct CourseCheckBody {
+    #[serde(default)]
+    current_step: String,
+    #[serde(default)]
+    recent_files: Vec<String>,
+    #[serde(default)]
+    workspace: String,
+}
 
+async fn jev_course_check(
+    State(app): State<ProxyApp>,
+    Json(req): Json<CourseCheckBody>,
+) -> axum::response::Response {
+    if req.current_step.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "current_step must not be empty").into_response();
+    }
+    if req.current_step.len() > 4000 {
+        return (StatusCode::BAD_REQUEST, "current_step exceeds 4000 bytes").into_response();
+    }
+    if req.recent_files.len() > 16 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "recent_files accepts at most 16 entries",
+        )
+            .into_response();
+    }
+    let snapshot = {
+        let mut state = lock(&app.inner.state);
+        if !req.workspace.is_empty() {
+            state.workflow.workspace = req.workspace.clone();
+        }
+        state.workflow.clone()
+    };
+    let judged = workflow::judge_course(
+        &app.inner.egress,
+        &app.inner.settings,
+        &snapshot,
+        &req.current_step,
+        &req.recent_files,
+    )
+    .await;
+    let (aligned, feedback, steer, stage) = match judged {
+        Ok((aligned, feedback)) => {
+            let stage = {
+                let mut state = lock(&app.inner.state);
+                workflow::note_course(&mut state.workflow, aligned);
+                state.workflow.stage.as_str()
+            };
+            let steer = if aligned {
+                None
+            } else {
+                Some(format!(
+                    "Off course per jev_course_check: {feedback}. Re-read the approved plan and take the next planned step, or call jev_reaim if the goal itself has changed."
+                ))
+            };
+            (aligned, feedback, steer, stage)
+        }
+        // A judge outage must not punish the worker with a stop signal.
+        Err(err) => (
+            true,
+            format!("course check unavailable ({err}); assuming aligned"),
+            None,
+            snapshot.stage.as_str(),
+        ),
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "course-check",
+        if aligned { "aligned" } else { "misaligned" },
+        "course",
+        if aligned { "continue" } else { "steer" },
+        "judge",
+        &feedback,
+        "",
+        "jev_course_check",
+        0.0,
+        if aligned { 0.0 } else { 1.0 },
+        0.0,
+    );
+    Json(json!({
+        "aligned": aligned,
+        "feedback": clip_bytes(&feedback, 2000),
+        "steer": steer,
+        "stage": stage,
+    }))
+    .into_response()
+}
 
+#[derive(Deserialize)]
+struct ReaimBody {
+    #[serde(default)]
+    new_goal: String,
+    #[serde(default)]
+    reason: String,
+}
 
+async fn jev_reaim(
+    State(app): State<ProxyApp>,
+    Json(req): Json<ReaimBody>,
+) -> axum::response::Response {
+    if req.new_goal.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "new_goal must not be empty").into_response();
+    }
+    if req.new_goal.len() > 2000 {
+        return (StatusCode::BAD_REQUEST, "new_goal exceeds 2000 bytes").into_response();
+    }
+    let (stage, pinned) = {
+        let mut state = lock(&app.inner.state);
+        workflow::note_reaim(&mut state.workflow, req.new_goal.trim());
+        (
+            state.workflow.stage.as_str(),
+            state.workflow.pinned_prompt.clone(),
+        )
+    };
+    let logged = if req.reason.trim().is_empty() {
+        format!("reaimed to: {pinned}")
+    } else {
+        format!(
+            "reaimed to: {pinned} ({})",
+            clip_bytes(req.reason.trim(), 500)
+        )
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "reaim",
+        "reaim",
+        "reaim",
+        "allow",
+        "local",
+        &logged,
+        "",
+        "jev_reaim",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({
+        "ok": true,
+        "stage": stage,
+        "pinned_prompt": pinned,
+    }))
+    .into_response()
+}
 
+#[derive(Deserialize)]
+struct ConsultBody {
+    #[serde(default)]
+    question: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    options: Vec<String>,
+    #[serde(default)]
+    context: String,
+}
 
+async fn jev_consult(
+    State(app): State<ProxyApp>,
+    Json(req): Json<ConsultBody>,
+) -> axum::response::Response {
+    if !app.inner.settings.enable_consult_tool {
+        return (StatusCode::FORBIDDEN, "jev_consult is disabled").into_response();
+    }
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "choice" | "score" | "boolean") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "kind must be choice, score, or boolean",
+        )
+            .into_response();
+    }
+    if req.question.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "question must not be empty").into_response();
+    }
+    if kind == "choice" && req.options.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "a choice consult requires at least one option",
+        )
+            .into_response();
+    }
+    if req.options.len() > 12 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "options accepts at most 12 entries",
+        )
+            .into_response();
+    }
+    let options_size = req.options.iter().map(|option| option.len()).sum::<usize>();
+    if req.question.len() + req.context.len() + options_size > 4096 {
+        return (StatusCode::BAD_REQUEST, "consult input exceeds 4096 bytes").into_response();
+    }
+    let answered = judge::ask_consult(
+        &app.inner.egress,
+        &app.inner.settings,
+        req.question.trim(),
+        &kind,
+        &req.options,
+        req.context.trim(),
+        app.inner.settings.judge_timeout,
+    )
+    .await;
+    let (answer, reason) = match answered {
+        Ok(pair) => pair,
+        Err(err) => (
+            Value::Null,
+            format!("consult unavailable ({err}); proceed with your own judgement"),
+        ),
+    };
+    log_hook(
+        &app,
+        "jev-tool",
+        "consult",
+        &kind,
+        "consult",
+        if answer.is_null() {
+            "unavailable"
+        } else {
+            "answer"
+        },
+        "jev",
+        &reason,
+        "",
+        "jev_consult",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({
+        "kind": kind,
+        "answer": answer,
+        "reason": clip_bytes(&reason, 2000),
+    }))
+    .into_response()
+}
 
+#[derive(Deserialize)]
+struct ReviewBody {
+    #[serde(default)]
+    workspace: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    diff: String,
+    #[serde(default)]
+    note: String,
+}
 
+async fn jev_review(
+    State(app): State<ProxyApp>,
+    Json(req): Json<ReviewBody>,
+) -> axum::response::Response {
+    let workspace = {
+        let mut state = lock(&app.inner.state);
+        if !req.workspace.is_empty() {
+            state.workflow.workspace = req.workspace.clone();
+        }
+        state.workflow.workspace.clone()
+    };
+    // Prefer the proxy's own git snapshot whenever the workspace is known:
+    // a worker-supplied status or diff cannot replace it.
+    let (status, diff) = if workspace.trim().is_empty() {
+        (req.status.clone(), req.diff.clone())
+    } else {
+        tokio::task::spawn_blocking(move || crate::audit::accept_ground_truth(&workspace))
+            .await
+            .unwrap_or_else(|_| {
+                (
+                    "(unavailable: git snapshot task failed)".to_string(),
+                    "(unavailable)".to_string(),
+                )
+            })
+    };
+    let snapshot = {
+        let state = lock(&app.inner.state);
+        state.workflow.clone()
+    };
+    let reviewed = workflow::review_diff(
+        &app.inner.egress,
+        &app.inner.settings,
+        &snapshot,
+        &req.note,
+        &status,
+        &diff,
+    )
+    .await;
+    let (verdict, summary, findings) = match reviewed {
+        Ok(parsed) => {
+            let pass = parsed.verdict == "PASS" && parsed.findings.is_empty();
+            {
+                let mut state = lock(&app.inner.state);
+                state.workflow.review_passed_since_edit = pass;
+            }
+            (parsed.verdict, parsed.summary, parsed.findings)
+        }
+        // Fail open: the acceptance route still runs its own diff review
+        // unless a real PASS was recorded above.
+        Err(err) => (
+            "PASS".to_string(),
+            format!("review unavailable ({err}); failing open"),
+            Vec::new(),
+        ),
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "review",
+        &verdict,
+        "review",
+        &verdict,
+        "judge",
+        &summary,
+        "",
+        "jev_review",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({
+        "verdict": verdict,
+        "summary": clip_bytes(&summary, 2000),
+        "findings": findings_json(&findings),
+    }))
+    .into_response()
+}
 
+#[derive(Deserialize)]
+struct DocReviewBody {
+    #[serde(default)]
+    excerpt: String,
+    #[serde(default)]
+    audience: String,
+    #[serde(default)]
+    requirements: String,
+}
 
+async fn doc_review(
+    app: &ProxyApp,
+    req: DocReviewBody,
+    part: &'static str,
+    checkpoint: &'static str,
+) -> axum::response::Response {
+    if !app.inner.settings.enable_doc_tools {
+        return (
+            StatusCode::FORBIDDEN,
+            "the document tools are disabled (enable_doc_tools = false)",
+        )
+            .into_response();
+    }
+    if req.excerpt.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "excerpt must not be empty").into_response();
+    }
+    if req.excerpt.len() > 8192 {
+        return (StatusCode::BAD_REQUEST, "excerpt exceeds 8192 bytes").into_response();
+    }
+    let reviewed = workflow::review_text(
+        &app.inner.egress,
+        &app.inner.settings,
+        part,
+        req.excerpt.trim(),
+        req.audience.trim(),
+        req.requirements.trim(),
+    )
+    .await;
+    let (verdict, summary, findings) = match reviewed {
+        Ok(parsed) => (parsed.verdict, parsed.summary, parsed.findings),
+        Err(err) => (
+            "PASS".to_string(),
+            format!("{checkpoint} unavailable ({err}); failing open"),
+            Vec::new(),
+        ),
+    };
+    log_hook(
+        app,
+        "jev-tool",
+        checkpoint,
+        &verdict,
+        checkpoint,
+        &verdict,
+        "judge",
+        &summary,
+        "",
+        if part == "text" {
+            "jev_text_review"
+        } else {
+            "jev_anti_slop"
+        },
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({
+        "verdict": verdict,
+        "summary": clip_bytes(&summary, 2000),
+        "findings": findings_json(&findings),
+    }))
+    .into_response()
+}
 
+async fn jev_text_review(
+    State(app): State<ProxyApp>,
+    Json(req): Json<DocReviewBody>,
+) -> axum::response::Response {
+    doc_review(&app, req, "text", "text-review").await
+}
 
+async fn jev_anti_slop(
+    State(app): State<ProxyApp>,
+    Json(req): Json<DocReviewBody>,
+) -> axum::response::Response {
+    doc_review(&app, req, "slop", "anti-slop").await
+}
 
+fn findings_json(findings: &[workflow::Finding]) -> Value {
+    findings
+        .iter()
+        .map(|finding| {
+            json!({
+                "requirement": finding.requirement,
+                "category": finding.category,
+                "detail": finding.detail,
+                "required_fix": finding.required_fix,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
 
+#[derive(Deserialize)]
+struct RequirementsBody {
+    #[serde(default)]
+    requirements: String,
+    #[serde(default)]
+    text: String,
+}
 
+async fn jev_requirements(
+    State(app): State<ProxyApp>,
+    Json(req): Json<RequirementsBody>,
+) -> impl IntoResponse {
+    let text = if req.requirements.is_empty() {
+        req.text
+    } else {
+        req.requirements
+    };
+    let pinned = {
+        let state = lock(&app.inner.state);
+        if state.workflow.pinned_prompt.is_empty() {
+            text.clone()
+        } else {
+            state.workflow.pinned_prompt.clone()
+        }
+    };
+    let judged = workflow::judge_approved(
+        &app.inner.egress,
+        &app.inner.settings,
+        "requirements",
+        &pinned,
+        &text,
+    )
+    .await;
+    let (approved, feedback) = match judged {
+        Ok(pair) => pair,
+        Err(err) => (false, format!("requirements check unavailable ({err})")),
+    };
+    let stage = {
+        let mut state = lock(&app.inner.state);
+        if state.workflow.pinned_prompt.is_empty() {
+            state.workflow.pinned_prompt = pinned;
+        }
+        workflow::note_requirements(&mut state.workflow, &text, approved);
+        state.workflow.stage.as_str()
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "requirements",
+        if approved { "approve" } else { "reject" },
+        "requirements",
+        if approved { "allow" } else { "deny" },
+        "judge",
+        &feedback,
+        "",
+        "",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({"approved": approved, "feedback": feedback, "stage": stage}))
+}
 
+#[derive(Deserialize)]
+struct PlanBody {
+    #[serde(default)]
+    plan: String,
+}
 
+async fn jev_plan(State(app): State<ProxyApp>, Json(req): Json<PlanBody>) -> impl IntoResponse {
+    let pinned = lock(&app.inner.state).workflow.pinned_prompt.clone();
+    let requirements = lock(&app.inner.state)
+        .workflow
+        .approved_requirements
+        .clone()
+        .unwrap_or_default();
+    let submission = format!("requirements:\n{requirements}\nplan:\n{}", req.plan);
+    let judged = workflow::judge_approved(
+        &app.inner.egress,
+        &app.inner.settings,
+        "plan",
+        &pinned,
+        &submission,
+    )
+    .await;
+    let (approved, feedback) = match judged {
+        Ok(pair) => pair,
+        Err(err) => (false, format!("plan check unavailable ({err})")),
+    };
+    let stage = {
+        let mut state = lock(&app.inner.state);
+        workflow::note_plan(&mut state.workflow, &req.plan, approved);
+        state.workflow.stage.as_str()
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "plan",
+        if approved { "approve" } else { "reject" },
+        "plan",
+        if approved { "allow" } else { "deny" },
+        "judge",
+        &feedback,
+        "",
+        "",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(json!({"approved": approved, "feedback": feedback, "stage": stage}))
+}
 
+#[derive(Deserialize)]
+struct PostExecBody {
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    mutated: bool,
+    exit_code: Option<i32>,
+    #[serde(default)]
+    output_tail: String,
+    #[serde(default)]
+    raw: String,
+    #[serde(default)]
+    workspace: String,
+}
 
+async fn jev_post_execute(
+    State(app): State<ProxyApp>,
+    Json(req): Json<PostExecBody>,
+) -> impl IntoResponse {
+    let raw_stop = req.raw.eq_ignore_ascii_case("stop");
+    let update = {
+        let mut state = lock(&app.inner.state);
+        if !req.workspace.is_empty() {
+            state.workflow.workspace = req.workspace.clone();
+        }
+        workflow::note_post(
+            &mut state.workflow,
+            &app.inner.settings,
+            workflow::PostNote {
+                tool: &req.tool,
+                command: &req.command,
+                mutated: req.mutated,
+                exit_code: req.exit_code,
+                output_tail: &req.output_tail,
+                raw_stop,
+            },
+        )
+    };
+    if let Some(steer) = &update.steer {
+        log_hook(
+            &app, "workflow", "course", "stop", "drift", "enforce", "local", steer, "", &req.tool,
+            0.0, 1.0, 0.0,
+        );
+    }
+    Json(json!({
+        "steer": update.steer,
+        "stage": update.stage.as_str(),
+        "consecutive_stop_signals": lock(&app.inner.state).workflow.consecutive_stop_signals,
+    }))
+}
 
+#[derive(Deserialize)]
+struct AcceptBody {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    diff: String,
+    #[serde(default)]
+    workspace: String,
+}
 
+async fn jev_accept(State(app): State<ProxyApp>, Json(req): Json<AcceptBody>) -> impl IntoResponse {
+    let workspace = {
+        let mut state = lock(&app.inner.state);
+        if !req.workspace.is_empty() {
+            state.workflow.workspace = req.workspace.clone();
+        }
+        state.workflow.workspace.clone()
+    };
+    if lock(&app.inner.state).workflow.acceptance_closed {
+        let warning = lock(&app.inner.state)
+            .workflow
+            .acceptance_warning
+            .clone()
+            .unwrap_or_else(|| "[jev: ACCEPTANCE FAILED]".into());
+        return Json(json!({
+            "pass": false,
+            "approved": false,
+            "allow_completion": true,
+            "feedback": warning,
+            "stage": "done",
+            "warning": warning,
+            "findings": [],
+        }));
+    }
+    let blocked = {
+        let state = lock(&app.inner.state);
+        workflow::deterministic_accept_block(&state.workflow)
+    };
+    let report: AcceptReport = if blocked.is_some() {
+        let mut state = lock(&app.inner.state);
+        workflow::finish_accept(
+            &mut state.workflow,
+            &app.inner.settings,
+            Ok(workflow::AcceptJson {
+                verdict: "FAIL".into(),
+                summary: String::new(),
+                findings: Vec::new(),
+            }),
+        )
+    } else {
+        let snapshot = {
+            let state = lock(&app.inner.state);
+            state.workflow.clone()
+        };
+        // Prefer the proxy's own git snapshot whenever the workspace is known
+        // so a worker-supplied status or diff cannot replace it.
+        let (status, diff) = if workspace.trim().is_empty() {
+            (req.status.clone(), req.diff.clone())
+        } else {
+            let workspace = workspace.clone();
+            tokio::task::spawn_blocking(move || crate::audit::accept_ground_truth(&workspace))
+                .await
+                .unwrap_or_else(|_| {
+                    (
+                        "(unavailable: git snapshot task failed)".to_string(),
+                        "(unavailable)".to_string(),
+                    )
+                })
+        };
+        let reviewed = workflow::review_acceptance(
+            &app.inner.egress,
+            &app.inner.settings,
+            &snapshot,
+            &req.summary,
+            &status,
+            &diff,
+            // A jev_review PASS since the last edit already covered the
+            // diff; acceptance then checks only the requirements.
+            !snapshot.review_passed_since_edit,
+        )
+        .await;
+        let mut state = lock(&app.inner.state);
+        workflow::finish_accept(&mut state.workflow, &app.inner.settings, reviewed)
+    };
+    log_hook(
+        &app,
+        "workflow",
+        "accept",
+        if report.pass { "PASS" } else { "FAIL" },
+        "acceptance",
+        if report.allow_completion {
+            "allow"
+        } else {
+            "deny"
+        },
+        "judge",
+        &report.feedback,
+        "",
+        "",
+        0.0,
+        0.0,
+        0.0,
+    );
+    Json(accept_json(&report))
+}
 
+fn accept_json(report: &AcceptReport) -> Value {
+    json!({
+        "pass": report.pass,
+        "approved": report.pass,
+        "allow_completion": report.allow_completion,
+        "feedback": report.feedback,
+        "stage": report.stage.as_str(),
+        "warning": report.warning,
+        "findings": report.findings.iter().map(|finding| json!({
+            "requirement": finding.requirement,
+            "category": finding.category,
+            "detail": finding.detail,
+            "required_fix": finding.required_fix,
+        })).collect::<Vec<_>>(),
+    })
+}
 
+#[derive(Deserialize)]
+struct ControlBody {
+    #[serde(default)]
+    command: String,
+}
 
+async fn jev_control(
+    State(app): State<ProxyApp>,
+    Json(req): Json<ControlBody>,
+) -> impl IntoResponse {
+    let mut state = lock(&app.inner.state);
+    let applied = workflow::control(&mut state.workflow, &req.command);
+    Json(json!({
+        "command": applied,
+        "stage": state.workflow.stage.as_str(),
+        "triage": state.workflow.triage.clone(),
+        "bypass": state.workflow.bypass,
+        "per_turn_judge": app.inner.settings.per_turn_judge,
+        "dirty": state.workflow.dirty_since_last_verification,
+        "accepted": state.workflow.accepted,
+        "dirty_since_last_verification": state.workflow.dirty_since_last_verification,
+        "acceptance_attempts": state.workflow.acceptance_attempts,
+    }))
+}
 
 fn guard_subject(req: &GuardBody) -> String {
     let command = req.command.trim();

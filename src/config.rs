@@ -110,7 +110,26 @@ pub enum ModelPin {
     Block,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkflowMode {
+    #[default]
+    Staged,
+    Advisory,
+    Shadow,
+    Off,
+}
 
+impl std::fmt::Display for WorkflowMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Staged => "staged",
+            Self::Advisory => "advisory",
+            Self::Shadow => "shadow",
+            Self::Off => "off",
+        })
+    }
+}
 
 impl std::fmt::Display for ModelPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -206,6 +225,40 @@ pub struct FileConfig {
     pub enforce_pinned_model: ModelPin,
     #[serde(default)]
     pub verdicts_path: Option<PathBuf>,
+    /// Staged workflow. `off` skips plan and acceptance gates. Safety stays.
+    #[serde(default)]
+    pub workflow_mode: WorkflowMode,
+    /// In `staged`, block edit/write/mutating bash until `jev_plan` is approved.
+    #[serde(default = "default_require_plan")]
+    pub require_plan_before_write: bool,
+    /// Consecutive raw `stop` signals before a course note ignores cooldown.
+    #[serde(default = "default_stop_escalate")]
+    pub consecutive_stop_escalate: u32,
+    /// Acceptance reviewer. Slash ids use OpenRouter; other ids use the worker origin.
+    #[serde(default = "default_acceptance_model")]
+    pub acceptance_model: String,
+    #[serde(default = "default_acceptance_timeout_ms")]
+    pub acceptance_timeout_ms: u64,
+    #[serde(default = "default_acceptance_max_retries")]
+    pub acceptance_max_retries: u32,
+    /// Per-turn background judging. Off by default: worker chat/SSE requests
+    /// stream through without a Jev call on every turn. Deterministic checks
+    /// (loop_repeat, policy hits, the model-pin warning, and the staged SSE
+    /// acceptance gate) stay on. The discrete `jev_*` tools call Jev on
+    /// demand instead.
+    #[serde(default = "default_per_turn_judge")]
+    pub per_turn_judge: bool,
+    /// Serve `/jev/consult` and let the bridge register `jev_consult`.
+    #[serde(default = "default_enable_consult_tool")]
+    pub enable_consult_tool: bool,
+    /// Serve `/jev/text-review` and `/jev/anti-slop` so the bridge can
+    /// register the document tools. Off keeps the lean toolset compact.
+    #[serde(default = "default_enable_doc_tools")]
+    pub enable_doc_tools: bool,
+    /// In `execute`, nudge a `jev_course_check` call after this many tool
+    /// steps without one. 0 disables the nudge.
+    #[serde(default = "default_course_check_interval_turns")]
+    pub course_check_interval_turns: u32,
 }
 
 fn default_listen() -> String {
@@ -277,6 +330,33 @@ fn default_audit_max_retries() -> u32 {
 fn default_openrouter_origin() -> String {
     "https://openrouter.ai/api".to_string()
 }
+fn default_require_plan() -> bool {
+    true
+}
+fn default_stop_escalate() -> u32 {
+    3
+}
+fn default_acceptance_model() -> String {
+    "deepseek-v4-pro".to_string()
+}
+fn default_acceptance_timeout_ms() -> u64 {
+    25_000
+}
+fn default_acceptance_max_retries() -> u32 {
+    2
+}
+fn default_per_turn_judge() -> bool {
+    false
+}
+fn default_enable_consult_tool() -> bool {
+    true
+}
+fn default_enable_doc_tools() -> bool {
+    false
+}
+fn default_course_check_interval_turns() -> u32 {
+    6
+}
 
 impl Default for FileConfig {
     fn default() -> Self {
@@ -309,6 +389,16 @@ impl Default for FileConfig {
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
             verdicts_path: None,
+            workflow_mode: WorkflowMode::Staged,
+            require_plan_before_write: default_require_plan(),
+            consecutive_stop_escalate: default_stop_escalate(),
+            acceptance_model: default_acceptance_model(),
+            acceptance_timeout_ms: default_acceptance_timeout_ms(),
+            acceptance_max_retries: default_acceptance_max_retries(),
+            per_turn_judge: default_per_turn_judge(),
+            enable_consult_tool: default_enable_consult_tool(),
+            enable_doc_tools: default_enable_doc_tools(),
+            course_check_interval_turns: default_course_check_interval_turns(),
         }
     }
 }
@@ -409,6 +499,16 @@ pub struct Settings {
     pub worker_key: String,
     pub router_key: String,
     pub port_file: Option<PathBuf>,
+    pub workflow_mode: WorkflowMode,
+    pub require_plan_before_write: bool,
+    pub consecutive_stop_escalate: u32,
+    pub acceptance_model: String,
+    pub acceptance_timeout: Duration,
+    pub acceptance_max_retries: u32,
+    pub per_turn_judge: bool,
+    pub enable_consult_tool: bool,
+    pub enable_doc_tools: bool,
+    pub course_check_interval_turns: u32,
 }
 
 impl Settings {
@@ -458,8 +558,26 @@ impl Settings {
         if file.audit_model.trim().is_empty() || file.openrouter_origin.trim().is_empty() {
             anyhow::bail!("audit_model and openrouter_origin must be set");
         }
-        if file.audit_model.contains("latest") || file.model.contains("latest") {
+        if file.audit_model.contains("latest")
+            || file.model.contains("latest")
+            || file.acceptance_model.contains("latest")
+        {
             anyhow::bail!("model ids must be pinned checkpoints, not a :latest alias");
+        }
+        if file.acceptance_timeout_ms == 0 || file.acceptance_timeout_ms > 120_000 {
+            anyhow::bail!("acceptance_timeout_ms must be between 1 and 120000");
+        }
+        if file.acceptance_max_retries > 5 {
+            anyhow::bail!("acceptance_max_retries must be at most 5");
+        }
+        if file.consecutive_stop_escalate == 0 {
+            anyhow::bail!("consecutive_stop_escalate must be at least 1");
+        }
+        if file.acceptance_model.trim().is_empty() {
+            anyhow::bail!("acceptance_model must be set");
+        }
+        if file.course_check_interval_turns > 100 {
+            anyhow::bail!("course_check_interval_turns must be at most 100");
         }
         Ok(Self {
             mode: file.mode,
@@ -493,6 +611,16 @@ impl Settings {
             worker_key,
             router_key,
             port_file: cli.port_file.clone(),
+            workflow_mode: file.workflow_mode,
+            require_plan_before_write: file.require_plan_before_write,
+            consecutive_stop_escalate: file.consecutive_stop_escalate,
+            acceptance_model: file.acceptance_model,
+            acceptance_timeout: Duration::from_millis(file.acceptance_timeout_ms),
+            acceptance_max_retries: file.acceptance_max_retries,
+            per_turn_judge: file.per_turn_judge,
+            enable_consult_tool: file.enable_consult_tool,
+            enable_doc_tools: file.enable_doc_tools,
+            course_check_interval_turns: file.course_check_interval_turns,
         })
     }
 
@@ -530,7 +658,17 @@ impl Settings {
             worker_key: "test-worker-key".to_string(),
             router_key: "test-router-key".to_string(),
             port_file: None,
+            workflow_mode: WorkflowMode::Off,
+            require_plan_before_write: true,
+            consecutive_stop_escalate: 3,
+            acceptance_model: "deepseek-v4-pro".into(),
+            acceptance_timeout: Duration::from_millis(25_000),
+            acceptance_max_retries: 2,
             // Production default: no Jev call on ordinary worker turns.
+            per_turn_judge: false,
+            enable_consult_tool: true,
+            enable_doc_tools: false,
+            course_check_interval_turns: 6,
         }
     }
 }
@@ -664,6 +802,36 @@ mod tests {
         assert_eq!(cfg.openrouter_origin, "https://openrouter.ai/api");
     }
 
+    #[test]
+    fn per_turn_judging_is_off_and_the_tool_flags_default() {
+        let absent: FileConfig = toml::from_str("mode = \"shadow\"").unwrap();
+        assert!(!absent.per_turn_judge);
+        assert!(absent.enable_consult_tool);
+        assert!(!absent.enable_doc_tools);
+        assert_eq!(absent.course_check_interval_turns, 6);
+        let explicit: FileConfig = toml::from_str(
+            "per_turn_judge = true\nenable_consult_tool = false\nenable_doc_tools = true\ncourse_check_interval_turns = 0",
+        )
+        .unwrap();
+        assert!(explicit.per_turn_judge);
+        assert!(!explicit.enable_consult_tool);
+        assert!(explicit.enable_doc_tools);
+        assert_eq!(explicit.course_check_interval_turns, 0);
+        let huge: FileConfig = toml::from_str("course_check_interval_turns = 101").unwrap();
+        let err = Settings::from_file(
+            huge,
+            &Cli {
+                listen: None,
+                upstream_proxy: None,
+                config: None,
+                port_file: None,
+            },
+            "worker".into(),
+            "router".into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("course_check_interval_turns"));
+    }
 
     #[test]
     fn read_only_streak_rejects_zero_and_defaults_when_absent() {

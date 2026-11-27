@@ -73,6 +73,7 @@ pub struct RollingState {
     pub(crate) hook_turns: u32,
     pub(crate) hook_last_emit: Option<u32>,
     pub(crate) hook_latched: Option<String>,
+    pub workflow: crate::workflow::Workflow,
 }
 
 impl Default for RollingState {
@@ -104,6 +105,7 @@ impl Default for RollingState {
             hook_turns: 0,
             hook_last_emit: None,
             hook_latched: None,
+            workflow: crate::workflow::Workflow::default(),
         }
     }
 }
@@ -122,6 +124,9 @@ impl RollingState {
                 let (task, constraints) = classify_task(&text);
                 self.task = task;
                 self.constraints = constraints;
+                if self.workflow.pinned_prompt.is_empty() {
+                    self.workflow.pinned_prompt = self.goal.clone();
+                }
             }
         }
         if let Some(text) = messages.iter().rev().find_map(real_user_text) {
