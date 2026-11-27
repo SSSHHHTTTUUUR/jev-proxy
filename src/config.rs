@@ -69,6 +69,68 @@ pub enum TuiField {
     Content,
 }
 
+/// What to do when `bash` is used only to read or search files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BashRead {
+    Off,
+    #[default]
+    Warn,
+    Block,
+}
+
+impl std::fmt::Display for BashRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Block => "block",
+        })
+    }
+}
+
+/// How a semantic guard behaves when Jev times out or returns an error.
+/// Hard blocks do not use this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardFallback {
+    #[default]
+    FailOpen,
+    FailClosed,
+}
+
+/// What to do when a worker request is not on the pinned checkpoint.
+/// An empty `expected_worker_model` disables the check in every mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelPin {
+    Off,
+    #[default]
+    Warn,
+    Block,
+}
+
+
+
+impl std::fmt::Display for ModelPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Warn => "warn",
+            Self::Block => "block",
+        })
+    }
+}
+
+impl std::fmt::Display for GuardFallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::FailOpen => "fail_open",
+            Self::FailClosed => "fail_closed",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -106,6 +168,42 @@ pub struct FileConfig {
     pub tui_notice: TuiNotice,
     #[serde(default = "default_tui_field")]
     pub tui_field: TuiField,
+    /// `bash` used only for cat/sed/head/tail/grep/rg/find.
+    #[serde(default = "default_bash_read")]
+    pub pre_exec_bash_read: BashRead,
+    /// Semantic `/jev/guard` when the judge times out. Hard blocks ignore this.
+    #[serde(default)]
+    pub guard_fallback: GuardFallback,
+    /// Budget for one semantic guard or `jev_check` call. The Cordis plugin
+    /// waits at most 2500ms, so this stays under that.
+    #[serde(default = "default_guard_timeout_ms")]
+    pub guard_timeout_ms: u64,
+    /// Register the `jev_check` tool. The proxy still serves `/jev/check`
+    /// when this is false; the plugin hides the tool.
+    #[serde(default = "default_enable_jev_tool")]
+    pub enable_jev_tool: bool,
+    /// Fresh-context delivery audit. Shadow mode never replaces a turn.
+    #[serde(default = "default_audit_enabled")]
+    pub audit_enabled: bool,
+    /// Pinned auditor model. Slash ids go to OpenRouter; other ids go to
+    /// the worker origin. Not a floating alias.
+    #[serde(default = "default_audit_model")]
+    pub audit_model: String,
+    #[serde(default = "default_audit_timeout_ms")]
+    pub audit_timeout_ms: u64,
+    /// Auditor FAIL intercepts while attempts are below this. The next FAIL
+    /// is delivered with an `[jev: AUDIT FAILED]` warning.
+    #[serde(default = "default_audit_max_retries")]
+    pub audit_max_retries: u32,
+    #[serde(default = "default_openrouter_origin")]
+    pub openrouter_origin: String,
+    /// Substring the worker model id must contain, e.g. `deepseek-v4.1-flash`.
+    /// A `:latest` alias fails even when the substring is present. Empty
+    /// skips the pin check so older files keep working.
+    #[serde(default)]
+    pub expected_worker_model: String,
+    #[serde(default)]
+    pub enforce_pinned_model: ModelPin,
     #[serde(default)]
     pub verdicts_path: Option<PathBuf>,
 }
@@ -155,6 +253,30 @@ fn default_tui_notice() -> TuiNotice {
 fn default_tui_field() -> TuiField {
     TuiField::Auto
 }
+fn default_bash_read() -> BashRead {
+    BashRead::Warn
+}
+fn default_guard_timeout_ms() -> u64 {
+    2000
+}
+fn default_enable_jev_tool() -> bool {
+    true
+}
+fn default_audit_enabled() -> bool {
+    true
+}
+fn default_audit_model() -> String {
+    "deepseek/deepseek-v4-pro".to_string()
+}
+fn default_audit_timeout_ms() -> u64 {
+    25_000
+}
+fn default_audit_max_retries() -> u32 {
+    2
+}
+fn default_openrouter_origin() -> String {
+    "https://openrouter.ai/api".to_string()
+}
 
 impl Default for FileConfig {
     fn default() -> Self {
@@ -175,6 +297,17 @@ impl Default for FileConfig {
             read_only_streak_turns: default_read_only_streak_turns(),
             tui_notice: default_tui_notice(),
             tui_field: default_tui_field(),
+            pre_exec_bash_read: default_bash_read(),
+            guard_fallback: GuardFallback::FailOpen,
+            guard_timeout_ms: default_guard_timeout_ms(),
+            enable_jev_tool: default_enable_jev_tool(),
+            audit_enabled: default_audit_enabled(),
+            audit_model: default_audit_model(),
+            audit_timeout_ms: default_audit_timeout_ms(),
+            audit_max_retries: default_audit_max_retries(),
+            openrouter_origin: default_openrouter_origin(),
+            expected_worker_model: String::new(),
+            enforce_pinned_model: ModelPin::Warn,
             verdicts_path: None,
         }
     }
@@ -261,6 +394,17 @@ pub struct Settings {
     pub read_only_streak_turns: u32,
     pub tui_notice: TuiNotice,
     pub tui_field: TuiField,
+    pub pre_exec_bash_read: BashRead,
+    pub guard_fallback: GuardFallback,
+    pub guard_timeout: Duration,
+    pub enable_jev_tool: bool,
+    pub audit_enabled: bool,
+    pub audit_model: String,
+    pub audit_timeout: Duration,
+    pub audit_max_retries: u32,
+    pub openrouter_origin: String,
+    pub expected_worker_model: String,
+    pub enforce_pinned_model: ModelPin,
     pub verdicts_path: PathBuf,
     pub worker_key: String,
     pub router_key: String,
@@ -299,8 +443,23 @@ impl Settings {
         if file.read_only_streak_turns == 0 {
             anyhow::bail!("read_only_streak_turns must be at least 1");
         }
+        if file.guard_timeout_ms == 0 || file.guard_timeout_ms > 10_000 {
+            anyhow::bail!("guard_timeout_ms must be between 1 and 10000");
+        }
         if file.worker_origin.trim().is_empty() || file.decisions_url.trim().is_empty() {
             anyhow::bail!("worker_origin and decisions_url must be set");
+        }
+        if file.audit_timeout_ms == 0 || file.audit_timeout_ms > 120_000 {
+            anyhow::bail!("audit_timeout_ms must be between 1 and 120000");
+        }
+        if file.audit_max_retries > 5 {
+            anyhow::bail!("audit_max_retries must be at most 5");
+        }
+        if file.audit_model.trim().is_empty() || file.openrouter_origin.trim().is_empty() {
+            anyhow::bail!("audit_model and openrouter_origin must be set");
+        }
+        if file.audit_model.contains("latest") || file.model.contains("latest") {
+            anyhow::bail!("model ids must be pinned checkpoints, not a :latest alias");
         }
         Ok(Self {
             mode: file.mode,
@@ -319,6 +478,17 @@ impl Settings {
             read_only_streak_turns: file.read_only_streak_turns,
             tui_notice: file.tui_notice,
             tui_field: file.tui_field,
+            pre_exec_bash_read: file.pre_exec_bash_read,
+            guard_fallback: file.guard_fallback,
+            guard_timeout: Duration::from_millis(file.guard_timeout_ms),
+            enable_jev_tool: file.enable_jev_tool,
+            audit_enabled: file.audit_enabled,
+            audit_model: file.audit_model,
+            audit_timeout: Duration::from_millis(file.audit_timeout_ms),
+            audit_max_retries: file.audit_max_retries,
+            openrouter_origin: file.openrouter_origin,
+            expected_worker_model: file.expected_worker_model,
+            enforce_pinned_model: file.enforce_pinned_model,
             verdicts_path: file.verdicts_path.unwrap_or_else(default_verdicts_path),
             worker_key,
             router_key,
@@ -345,10 +515,22 @@ impl Settings {
             read_only_streak_turns: 15,
             tui_notice: TuiNotice::Stop,
             tui_field: TuiField::Auto,
+            pre_exec_bash_read: BashRead::Warn,
+            guard_fallback: GuardFallback::FailOpen,
+            guard_timeout: Duration::from_millis(2000),
+            enable_jev_tool: true,
+            audit_enabled: false,
+            audit_model: "deepseek/deepseek-v4-pro".to_string(),
+            audit_timeout: Duration::from_millis(25000),
+            audit_max_retries: 2,
+            openrouter_origin: "http://127.0.0.1:9".to_string(),
+            expected_worker_model: String::new(),
+            enforce_pinned_model: ModelPin::Warn,
             verdicts_path: std::env::temp_dir().join("jev-proxy-test-verdicts.jsonl"),
             worker_key: "test-worker-key".to_string(),
             router_key: "test-router-key".to_string(),
             port_file: None,
+            // Production default: no Jev call on ordinary worker turns.
         }
     }
 }
@@ -469,7 +651,19 @@ mod tests {
         assert_eq!(cfg.read_only_streak_turns, 15);
         assert_eq!(cfg.tui_notice, TuiNotice::Stop);
         assert_eq!(cfg.tui_field, TuiField::Auto);
+        assert_eq!(cfg.pre_exec_bash_read, BashRead::Warn);
+        assert_eq!(cfg.guard_fallback, GuardFallback::FailOpen);
+        assert_eq!(cfg.guard_timeout_ms, 2000);
+        assert!(cfg.enable_jev_tool);
+        assert!(cfg.audit_enabled);
+        assert_eq!(cfg.audit_model, "deepseek/deepseek-v4-pro");
+        assert_eq!(cfg.audit_timeout_ms, 25_000);
+        assert_eq!(cfg.audit_max_retries, 2);
+        assert!(cfg.expected_worker_model.is_empty());
+        assert_eq!(cfg.enforce_pinned_model, ModelPin::Warn);
+        assert_eq!(cfg.openrouter_origin, "https://openrouter.ai/api");
     }
+
 
     #[test]
     fn read_only_streak_rejects_zero_and_defaults_when_absent() {
@@ -500,6 +694,27 @@ mod tests {
         assert_eq!(cfg.tui_field, TuiField::Content);
         assert!(toml::from_str::<FileConfig>("tui_notice = \"sometimes\"").is_err());
         assert!(toml::from_str::<FileConfig>("tui_field = \"stream\"").is_err());
+    }
+
+    #[test]
+    fn latest_aliases_are_rejected() {
+        let latest = FileConfig {
+            model: "deepseek-v4.1-flash:latest".into(),
+            ..FileConfig::default()
+        };
+        let err = Settings::from_file(
+            latest,
+            &Cli {
+                listen: None,
+                upstream_proxy: None,
+                config: None,
+                port_file: None,
+            },
+            "worker".into(),
+            "router".into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("pinned checkpoints"));
     }
 
     #[test]

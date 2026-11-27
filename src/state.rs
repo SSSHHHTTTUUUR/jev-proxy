@@ -10,6 +10,34 @@ use serde_json::{json, Value};
 
 use crate::enforce::{message_tool_batch, ToolCall};
 
+/// One build, test, lint, or check command after the latest mutating edit.
+#[derive(Debug, Clone)]
+pub struct LedgerEntry {
+    pub command: String,
+    pub exit_code: i32,
+    pub exit_ok: bool,
+    pub output_tail: String,
+}
+
+/// Pinned objectives that ask the worker to stop before implementing.
+pub fn is_approval_goal(goal: &str) -> bool {
+    let lower = goal.to_ascii_lowercase();
+    [
+        "stop for approval",
+        "wait for approval",
+        "for my approval",
+        "do not implement",
+        "don't implement",
+        "mockup",
+        "mock-up",
+        "ask before editing",
+        "before you edit",
+        "approval checkpoint",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 #[derive(Debug, Clone)]
 pub struct RollingState {
     goal: String,
@@ -21,11 +49,30 @@ pub struct RollingState {
     seen_messages: usize,
     /// Inspection key → how many times that file/range was read.
     read_counts: Vec<(String, u32)>,
-    read_only_streak: u32,
+    pub(crate) read_only_streak: u32,
     read_only_streak_turns: u32,
     /// Set once an implementation task has crossed the streak threshold.
     /// Cleared by the next mutating turn so a later streak can fire again.
-    streak_signal: Option<String>,
+    pub(crate) streak_signal: Option<String>,
+    /// A code edit or mutating shell landed after the last successful
+    /// verification command. The completion gate reads this.
+    pub(crate) dirty_since_verification: bool,
+    /// Any code edit in this session, including ones already verified.
+    /// The delivery audit reads this; a passing check does not clear it.
+    pub(crate) ever_mutated: bool,
+    pub(crate) workspace: String,
+    pub(crate) ledger: Vec<LedgerEntry>,
+    pub(crate) audit_attempts: u32,
+    pub(crate) audit_closed: bool,
+    pub(crate) audit_findings: String,
+    pub(crate) audit_intercept: Option<String>,
+    pub(crate) hook_reads: Vec<(String, u32)>,
+    pub(crate) hook_fail_command: Option<String>,
+    pub(crate) hook_fail_repeats: u32,
+    pub(crate) hook_edit_paths: Vec<String>,
+    pub(crate) hook_turns: u32,
+    pub(crate) hook_last_emit: Option<u32>,
+    pub(crate) hook_latched: Option<String>,
 }
 
 impl Default for RollingState {
@@ -42,6 +89,21 @@ impl Default for RollingState {
             read_only_streak: 0,
             read_only_streak_turns: 15,
             streak_signal: None,
+            dirty_since_verification: false,
+            ever_mutated: false,
+            workspace: String::new(),
+            ledger: Vec::new(),
+            audit_attempts: 0,
+            audit_closed: false,
+            audit_findings: String::new(),
+            audit_intercept: None,
+            hook_reads: Vec::new(),
+            hook_fail_command: None,
+            hook_fail_repeats: 0,
+            hook_edit_paths: Vec::new(),
+            hook_turns: 0,
+            hook_last_emit: None,
+            hook_latched: None,
         }
     }
 }
@@ -96,6 +158,42 @@ impl RollingState {
         self.read_only_streak_turns = turns.max(1);
     }
 
+    pub fn task_kind(&self) -> &'static str {
+        self.task
+    }
+
+    pub fn goal_text(&self) -> &str {
+        &self.goal
+    }
+
+    pub fn dirty_since_verification(&self) -> bool {
+        self.dirty_since_verification
+    }
+
+    /// Pin the objective once. Later progress calls must not rewrite it, or
+    /// the cached goal the judge sees would drift with every tool.
+    pub fn pin_objective(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || !self.goal.is_empty() {
+            return;
+        }
+        self.goal = redact(&clip(trimmed, 1500));
+        let (task, constraints) = classify_task(&self.goal);
+        self.task = task;
+        self.constraints = constraints;
+    }
+
+    pub(crate) fn reset_hook_episode(&mut self) {
+        self.read_only_streak = 0;
+        self.streak_signal = None;
+        self.hook_fail_command = None;
+        self.hook_fail_repeats = 0;
+        self.hook_edit_paths.clear();
+        self.hook_latched = None;
+        self.signals
+            .retain(|signal| !signal.starts_with("read-only-streak "));
+    }
+
     fn record_batch(&mut self, batch: &[ToolCall]) {
         let read_only = batch.iter().all(is_read_only_call);
         let mut parts = Vec::with_capacity(batch.len());
@@ -116,6 +214,15 @@ impl RollingState {
             )
         };
         self.recent.push(line);
+        if batch.iter().any(is_code_edit_call) {
+            self.dirty_since_verification = true;
+            self.ever_mutated = true;
+            self.ledger.clear();
+            self.audit_attempts = 0;
+            self.audit_closed = false;
+            self.audit_findings.clear();
+            self.audit_intercept = None;
+        }
         self.note_turn(read_only);
     }
 
@@ -174,6 +281,7 @@ impl RollingState {
         self.read_counts.clear();
         self.read_only_streak = 0;
         self.streak_signal = None;
+        self.hook_reads.clear();
         self.signals.retain(|signal| {
             !signal.starts_with("repeated-read ") && !signal.starts_with("read-only-streak ")
         });
@@ -393,6 +501,13 @@ fn call_arg_hint(call: &ToolCall) -> String {
         raw = call.args.clone();
     }
     clip(&redact(&one_line(&raw)), 140)
+}
+
+fn is_code_edit_call(call: &ToolCall) -> bool {
+    matches!(
+        call.name.to_ascii_lowercase().as_str(),
+        "edit" | "write" | "apply_patch" | "applypatch" | "notebookedit"
+    )
 }
 
 fn is_read_only_call(call: &ToolCall) -> bool {

@@ -279,6 +279,23 @@ fn is_final_event(event: &[u8]) -> bool {
         })
 }
 
+/// One reasoning chunk whose text is exact. Audit skips and model-pin
+/// warnings use this so they are not reformatted by [`Notice::badge`].
+pub fn reasoning_event(text: &str) -> String {
+    let chunk = json!({
+        "id": "chatcmpl-jev",
+        "object": "chat.completion.chunk",
+        "created": 0,
+        "model": "jev-proxy",
+        "choices": [{
+            "index": 0,
+            "delta": {"reasoning_content": text},
+            "finish_reason": null
+        }]
+    });
+    format!("data: {chunk}\n\n")
+}
+
 pub fn synthetic(
     family: Family,
     text: &str,
