@@ -72,6 +72,71 @@ tui_notice = "stop"
 #   content   — always delta.content (main chat transcript)
 tui_field = "auto"
 
+# bash used only to read or search files, when read/grep/glob are available:
+#   off    — leave the call alone
+#   warn   — allow it and attach a reminder to use read/grep/glob (default)
+#   block  — reject the bash call before it runs
+pre_exec_bash_read = "warn"
+
+# Semantic /jev/guard when the judge times out or errors. Hard blocks ignore this.
+#   fail_open   — allow the non-blacklisted command (default)
+#   fail_closed — deny it
+guard_fallback = "fail_open"
+
+# Budget for one semantic guard or jev_check call. 1..=10000 milliseconds.
+guard_timeout_ms = 2000
+
+# Register the agent-callable jev_check tool in the dsh-jev plugin.
+enable_jev_tool = true
+
 # Uncomment to override. Default is $XDG_STATE_HOME/jev-proxy/verdicts.jsonl
 # or ~/.local/state/jev-proxy/verdicts.jsonl.
 # verdicts_path = "/home/you/.local/state/jev-proxy/verdicts.jsonl"
+
+# Fresh-context delivery audit. A slash model id is sent to OpenRouter.
+# audit_enabled defaults to true. The claim pre-check does not spend a retry.
+audit_enabled = true
+audit_model = "deepseek/deepseek-v4-pro"
+audit_timeout_ms = 25000
+audit_max_retries = 2
+
+# Origin for slash model ids (the auditor and a pinned OpenRouter worker).
+# No /v1 suffix: the proxy adds it the same way as worker_origin.
+openrouter_origin = "https://openrouter.ai/api"
+
+# Substring the worker model must contain. A :latest alias is rejected even
+# when this substring is present. off | warn | block.
+# Empty expected_worker_model disables the check.
+expected_worker_model = "deepseek-v4.1-flash"
+enforce_pinned_model = "warn"
+
+# Staged supervisor: idle -> requirements -> plan -> execute -> acceptance -> done.
+# off skips the plan and acceptance gates. Safety blocks stay on.
+workflow_mode = "staged"
+require_plan_before_write = true
+consecutive_stop_escalate = 3
+# Slash ids go to OpenRouter. This id stays on the OpenCode Go worker origin.
+acceptance_model = "deepseek-v4-pro"
+acceptance_timeout_ms = 25000
+acceptance_max_retries = 2
+
+# Per-turn background judging is OFF by default. Worker chat/SSE requests
+# stream straight through: no Jev call on every turn, zero added latency,
+# no drift/loop/premature noise. The deterministic checks stay on (exact
+# loop_repeat, policy hits, the expected_worker_model one-shot warning, and
+# the staged SSE acceptance gate), and the discrete jev_* tools call Jev on
+# demand: triage, requirements, plan-review, course-check, consult, review,
+# acceptance, and the document tools. Set true to restore the old
+# always-on judge.
+per_turn_judge = false
+
+# Expose jev_consult (typed choice/score/boolean questions to Jev).
+enable_consult_tool = true
+
+# Expose jev_text_review and jev_anti_slop for documentation and thesis
+# work. Off by default so the lean toolset stays compact for coding.
+enable_doc_tools = false
+
+# In execute, nudge a jev_course_check call after this many tool steps
+# without one. 0 disables the nudge.
+course_check_interval_turns = 6
