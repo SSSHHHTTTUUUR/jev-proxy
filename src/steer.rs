@@ -3,7 +3,6 @@
 //! Notes produced here are concrete instructions for `additionalContexts` or
 //! a follow-up steer. They are not generic signal tags.
 
-use crate::audit::{self, ProgressNote};
 use crate::config::Mode;
 use crate::policy::{self, is_code_edit_tool, is_verifier};
 use crate::state::{is_approval_goal, redact, RollingState};
@@ -18,8 +17,6 @@ pub struct ProgressStep {
     pub exit_ok: bool,
     pub mutated: bool,
     pub workspace: String,
-    pub exit_code: Option<i32>,
-    pub output_tail: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,25 +35,17 @@ pub fn record_progress(
     state.hook_turns = state.hook_turns.saturating_add(1);
     let command = step.command.trim();
     let mutating = step.mutated || is_code_edit_tool(&step.tool);
-    audit::note_progress(
-        state,
-        &ProgressNote {
-            workspace: &step.workspace,
-            command,
-            output_tail: &step.output_tail,
-            exit_code: step.exit_code,
-            exit_ok: step.exit_ok,
-            mutating,
-        },
-    );
+    if !step.workspace.trim().is_empty() {
+        state.workspace = step.workspace.trim().to_string();
+    }
     if step.exit_ok && is_verifier(command) {
-        state.dirty_since_verification = false;
+        state.workflow.dirty_since_last_verification = false;
         state.reset_hook_episode();
         return None;
     }
 
     if mutating {
-        state.dirty_since_verification = true;
+        state.workflow.dirty_since_last_verification = true;
         state.read_only_streak = 0;
         state.streak_signal = None;
         state.hook_fail_command = None;
@@ -319,8 +308,6 @@ mod tests {
             exit_ok,
             mutated,
             workspace: String::new(),
-            exit_code: None,
-            output_tail: String::new(),
         }
     }
 
@@ -402,12 +389,12 @@ mod tests {
     fn approval_and_readonly_do_not_intercept() {
         let mut state = RollingState::default();
         with_goal(&mut state, "implement the UI but stop for approval");
-        state.dirty_since_verification = true;
+        state.workflow.dirty_since_last_verification = true;
         assert!(intercept_stop(&state, Mode::Enforce, Some(0.9), 0.7, true).is_none());
 
         let mut audit = RollingState::default();
         with_goal(&mut audit, "review the module, read-only");
-        audit.dirty_since_verification = true;
+        audit.workflow.dirty_since_last_verification = true;
         assert!(intercept_stop(&audit, Mode::Enforce, Some(0.9), 0.7, true).is_none());
     }
 
@@ -416,7 +403,7 @@ mod tests {
         let mut state = RollingState::default();
         with_goal(&mut state, "implement the parser");
         assert!(intercept_stop(&state, Mode::Enforce, Some(0.9), 0.7, true).is_none());
-        state.dirty_since_verification = true;
+        state.workflow.dirty_since_last_verification = true;
         let text = intercept_stop(&state, Mode::Enforce, None, 0.7, true).unwrap();
         assert!(text.contains("cargo test"));
         assert!(intercept_stop(&state, Mode::Advisory, Some(0.2), 0.7, true).is_none());

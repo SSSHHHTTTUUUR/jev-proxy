@@ -10,15 +10,6 @@ use serde_json::{json, Value};
 
 use crate::enforce::{message_tool_batch, ToolCall};
 
-/// One build, test, lint, or check command after the latest mutating edit.
-#[derive(Debug, Clone)]
-pub struct LedgerEntry {
-    pub command: String,
-    pub exit_code: i32,
-    pub exit_ok: bool,
-    pub output_tail: String,
-}
-
 /// Pinned objectives that ask the worker to stop before implementing.
 pub fn is_approval_goal(goal: &str) -> bool {
     let lower = goal.to_ascii_lowercase();
@@ -54,18 +45,9 @@ pub struct RollingState {
     /// Set once an implementation task has crossed the streak threshold.
     /// Cleared by the next mutating turn so a later streak can fire again.
     pub(crate) streak_signal: Option<String>,
-    /// A code edit or mutating shell landed after the last successful
-    /// verification command. The completion gate reads this.
-    pub(crate) dirty_since_verification: bool,
-    /// Any code edit in this session, including ones already verified.
-    /// The delivery audit reads this; a passing check does not clear it.
-    pub(crate) ever_mutated: bool,
+    /// Digest of the initial message to detect a replaced transcript after reset.
+    head_digest: Option<String>,
     pub(crate) workspace: String,
-    pub(crate) ledger: Vec<LedgerEntry>,
-    pub(crate) audit_attempts: u32,
-    pub(crate) audit_closed: bool,
-    pub(crate) audit_findings: String,
-    pub(crate) audit_intercept: Option<String>,
     pub(crate) hook_reads: Vec<(String, u32)>,
     pub(crate) hook_fail_command: Option<String>,
     pub(crate) hook_fail_repeats: u32,
@@ -90,14 +72,8 @@ impl Default for RollingState {
             read_only_streak: 0,
             read_only_streak_turns: 15,
             streak_signal: None,
-            dirty_since_verification: false,
-            ever_mutated: false,
+            head_digest: None,
             workspace: String::new(),
-            ledger: Vec::new(),
-            audit_attempts: 0,
-            audit_closed: false,
-            audit_findings: String::new(),
-            audit_intercept: None,
             hook_reads: Vec::new(),
             hook_fail_command: None,
             hook_fail_repeats: 0,
@@ -118,31 +94,36 @@ impl RollingState {
         let Some(messages) = value.get("messages").and_then(|m| m.as_array()) else {
             return;
         };
-        if self.goal.is_empty() {
-            if let Some(text) = messages.iter().find_map(real_user_text) {
-                self.goal = redact(&clip(&text, 1500));
-                let (task, constraints) = classify_task(&text);
-                self.task = task;
-                self.constraints = constraints;
-                if self.workflow.pinned_prompt.is_empty() {
-                    self.workflow.pinned_prompt = self.goal.clone();
-                }
-            }
-        }
-        if let Some(text) = messages.iter().rev().find_map(real_user_text) {
-            let plan = redact(&clip(&text, 800));
-            if !plan.is_empty() {
-                self.plan = plan;
-            }
-        }
-        if messages.len() < self.seen_messages {
+        let head = messages.first().map(|msg| clip(&msg.to_string(), 256));
+        if messages.len() < self.seen_messages
+            || (self.seen_messages > 0 && self.head_digest != head)
+        {
             // A compacted or replaced transcript: reread it without keeping
             // stale duplicate tool lines or read counters.
             self.seen_messages = 0;
             self.recent.clear();
             self.reset_read_tracking();
         }
+        self.head_digest = head;
         let start = self.seen_messages.min(messages.len());
+        if self.goal.is_empty() {
+            if let Some(text) = messages[start..].iter().find_map(real_user_text) {
+                let cleaned = redact(&text);
+                self.goal = clip(&cleaned, 1500);
+                let (task, constraints) = classify_task(&text);
+                self.task = task;
+                self.constraints = constraints;
+                if self.workflow.pinned_prompt.is_empty() {
+                    self.workflow.pinned_prompt = clip(&cleaned, 8000);
+                }
+            }
+        }
+        if let Some(text) = messages.iter().rev().find_map(real_user_text) {
+            let plan = clip(&redact(&text), 800);
+            if !plan.is_empty() {
+                self.plan = plan;
+            }
+        }
         for msg in &messages[start..] {
             let batch = message_tool_batch(msg);
             if !batch.is_empty() {
@@ -172,7 +153,26 @@ impl RollingState {
     }
 
     pub fn dirty_since_verification(&self) -> bool {
-        self.dirty_since_verification
+        self.workflow.dirty_since_last_verification
+    }
+
+    /// Reset per-session supervisor memory on `/jev reset`, keeping the
+    /// workspace, streak threshold, and transcript cursor so older edits in an
+    /// append-only chat do not immediately re-arm the dirty flag.
+    pub fn reset_session(&mut self) {
+        let keep_streak = self.read_only_streak_turns;
+        let keep_workspace = self.workspace.clone();
+        let keep_seen = self.seen_messages;
+        let keep_head = self.head_digest.clone();
+        let keep_workflow_ws = self.workflow.workspace.clone();
+        let keep_epoch = self.workflow.epoch;
+        *self = Self::default();
+        self.read_only_streak_turns = keep_streak;
+        self.workspace = keep_workspace;
+        self.seen_messages = keep_seen;
+        self.head_digest = keep_head;
+        self.workflow.workspace = keep_workflow_ws;
+        self.workflow.epoch = keep_epoch;
     }
 
     /// Pin the objective once. Later progress calls must not rewrite it, or
@@ -220,13 +220,7 @@ impl RollingState {
         };
         self.recent.push(line);
         if batch.iter().any(is_code_edit_call) {
-            self.dirty_since_verification = true;
-            self.ever_mutated = true;
-            self.ledger.clear();
-            self.audit_attempts = 0;
-            self.audit_closed = false;
-            self.audit_findings.clear();
-            self.audit_intercept = None;
+            self.workflow.dirty_since_last_verification = true;
         }
         self.note_turn(read_only);
     }
@@ -235,7 +229,7 @@ impl RollingState {
         let Some(inspection) = inspection_of(call) else {
             return summarize_call(call);
         };
-        let key = inspection.key();
+        let key = redact(&inspection.key());
         let repeated = self.note_inspection(&key);
         if repeated {
             self.push_signal(format!("repeated-read {key}"));
@@ -308,7 +302,7 @@ impl RollingState {
     }
 
     pub fn push_signal(&mut self, signal: impl Into<String>) {
-        let signal = signal.into();
+        let signal = redact(&signal.into());
         if self.signals.last().map(String::as_str) == Some(signal.as_str()) {
             return;
         }
@@ -871,8 +865,8 @@ fn parse_grep(kind: &'static str, args: &[String]) -> Option<Inspection> {
     };
     Some(Inspection {
         kind,
-        target,
-        range: pattern.map(|text| format!("/{text}/")),
+        target: redact(&target),
+        range: pattern.map(|text| format!("/{}/", redact(&text))),
     })
 }
 
@@ -1261,5 +1255,30 @@ mod tests {
             .unwrap()
             .iter()
             .all(|signal| { !signal.as_str().unwrap().starts_with("read-only-streak ") }));
+    }
+
+    #[test]
+    fn observe_keeps_8kb_pinned_prompt_and_redacts_grep_signals() {
+        let long = format!("prefix {} suffix", "a".repeat(3000));
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": long},
+                bash_message("grep sk-secret12345678 src/lib.rs"),
+                bash_message("grep sk-secret12345678 src/lib.rs")
+            ]
+        })
+        .to_string();
+        let mut state = RollingState::default();
+        state.observe(&body);
+        assert!(state.workflow.pinned_prompt.len() > 1500);
+        assert!(state.workflow.pinned_prompt.ends_with("suffix"));
+        assert!(!state
+            .signals()
+            .iter()
+            .any(|s| s.contains("sk-secret12345678")));
+        assert!(!state
+            .recent_tools(4)
+            .iter()
+            .any(|t| t.contains("sk-secret12345678")));
     }
 }

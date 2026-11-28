@@ -201,19 +201,6 @@ pub struct FileConfig {
     /// when this is false; the plugin hides the tool.
     #[serde(default = "default_enable_jev_tool")]
     pub enable_jev_tool: bool,
-    /// Fresh-context delivery audit. Shadow mode never replaces a turn.
-    #[serde(default = "default_audit_enabled")]
-    pub audit_enabled: bool,
-    /// Pinned auditor model. Slash ids go to OpenRouter; other ids go to
-    /// the worker origin. Not a floating alias.
-    #[serde(default = "default_audit_model")]
-    pub audit_model: String,
-    #[serde(default = "default_audit_timeout_ms")]
-    pub audit_timeout_ms: u64,
-    /// Auditor FAIL intercepts while attempts are below this. The next FAIL
-    /// is delivered with an `[jev: AUDIT FAILED]` warning.
-    #[serde(default = "default_audit_max_retries")]
-    pub audit_max_retries: u32,
     #[serde(default = "default_openrouter_origin")]
     pub openrouter_origin: String,
     /// Substring the worker model id must contain, e.g. `deepseek-v4.1-flash`.
@@ -225,26 +212,19 @@ pub struct FileConfig {
     pub enforce_pinned_model: ModelPin,
     #[serde(default)]
     pub verdicts_path: Option<PathBuf>,
-    /// Staged workflow. `off` skips plan and acceptance gates. Safety stays.
+    /// Staged workflow. `off` skips the plan gate. Safety stays.
     #[serde(default)]
     pub workflow_mode: WorkflowMode,
-    /// In `staged`, block edit/write/mutating bash until `jev_plan` is approved.
+    /// In `staged`, block edit/write/mutating bash until `jev_plan_review` is approved.
     #[serde(default = "default_require_plan")]
     pub require_plan_before_write: bool,
     /// Consecutive raw `stop` signals before a course note ignores cooldown.
     #[serde(default = "default_stop_escalate")]
     pub consecutive_stop_escalate: u32,
-    /// Acceptance reviewer. Slash ids use OpenRouter; other ids use the worker origin.
-    #[serde(default = "default_acceptance_model")]
-    pub acceptance_model: String,
-    #[serde(default = "default_acceptance_timeout_ms")]
-    pub acceptance_timeout_ms: u64,
-    #[serde(default = "default_acceptance_max_retries")]
-    pub acceptance_max_retries: u32,
     /// Per-turn background judging. Off by default: worker chat/SSE requests
     /// stream through without a Jev call on every turn. Deterministic checks
-    /// (loop_repeat, policy hits, the model-pin warning, and the staged SSE
-    /// acceptance gate) stay on. The discrete `jev_*` tools call Jev on
+    /// (loop_repeat, policy hits, the model-pin warning, and the local
+    /// completion gate) stay on. The discrete `jev_*` tools call Jev on
     /// demand instead.
     #[serde(default = "default_per_turn_judge")]
     pub per_turn_judge: bool,
@@ -315,18 +295,6 @@ fn default_guard_timeout_ms() -> u64 {
 fn default_enable_jev_tool() -> bool {
     true
 }
-fn default_audit_enabled() -> bool {
-    true
-}
-fn default_audit_model() -> String {
-    "deepseek/deepseek-v4-pro".to_string()
-}
-fn default_audit_timeout_ms() -> u64 {
-    25_000
-}
-fn default_audit_max_retries() -> u32 {
-    2
-}
 fn default_openrouter_origin() -> String {
     "https://openrouter.ai/api".to_string()
 }
@@ -335,15 +303,6 @@ fn default_require_plan() -> bool {
 }
 fn default_stop_escalate() -> u32 {
     3
-}
-fn default_acceptance_model() -> String {
-    "deepseek-v4-pro".to_string()
-}
-fn default_acceptance_timeout_ms() -> u64 {
-    25_000
-}
-fn default_acceptance_max_retries() -> u32 {
-    2
 }
 fn default_per_turn_judge() -> bool {
     false
@@ -381,10 +340,6 @@ impl Default for FileConfig {
             guard_fallback: GuardFallback::FailOpen,
             guard_timeout_ms: default_guard_timeout_ms(),
             enable_jev_tool: default_enable_jev_tool(),
-            audit_enabled: default_audit_enabled(),
-            audit_model: default_audit_model(),
-            audit_timeout_ms: default_audit_timeout_ms(),
-            audit_max_retries: default_audit_max_retries(),
             openrouter_origin: default_openrouter_origin(),
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
@@ -392,9 +347,6 @@ impl Default for FileConfig {
             workflow_mode: WorkflowMode::Staged,
             require_plan_before_write: default_require_plan(),
             consecutive_stop_escalate: default_stop_escalate(),
-            acceptance_model: default_acceptance_model(),
-            acceptance_timeout_ms: default_acceptance_timeout_ms(),
-            acceptance_max_retries: default_acceptance_max_retries(),
             per_turn_judge: default_per_turn_judge(),
             enable_consult_tool: default_enable_consult_tool(),
             enable_doc_tools: default_enable_doc_tools(),
@@ -409,6 +361,7 @@ pub struct Cli {
     pub upstream_proxy: Option<String>,
     pub config: Option<PathBuf>,
     pub port_file: Option<PathBuf>,
+    pub control_token_file: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -429,6 +382,7 @@ where
         upstream_proxy: None,
         config: None,
         port_file: None,
+        control_token_file: None,
     };
     while let Some(arg) = args.next() {
         let arg = arg.as_ref();
@@ -451,6 +405,7 @@ where
             "--upstream-proxy" => cli.upstream_proxy = Some(value),
             "--config" => cli.config = Some(PathBuf::from(value)),
             "--port-file" => cli.port_file = Some(PathBuf::from(value)),
+            "--control-token-file" => cli.control_token_file = Some(PathBuf::from(value)),
             "--mode" => return Err("mode is read from jev.toml, not the command line".to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -461,9 +416,12 @@ where
 pub const USAGE: &str = "\
 jev-proxy [--listen 127.0.0.1:0] [--upstream-proxy http://127.0.0.1:1080]
           [--config ~/.config/dsh/jev.toml] [--port-file PATH]
+          [--control-token-file PATH]
 
 Mode is shadow, advisory, or enforce in the config file. API keys are
-OPENCODE_GO_API_KEY and OPENROUTER_API_KEY in the environment.
+OPENCODE_GO_API_KEY and OPENROUTER_API_KEY in the environment. When a
+control token file is supplied, POST /jev/control requires the matching
+x-jev-control-token header.
 ";
 
 #[derive(Debug, Clone)]
@@ -488,23 +446,17 @@ pub struct Settings {
     pub guard_fallback: GuardFallback,
     pub guard_timeout: Duration,
     pub enable_jev_tool: bool,
-    pub audit_enabled: bool,
-    pub audit_model: String,
-    pub audit_timeout: Duration,
-    pub audit_max_retries: u32,
     pub openrouter_origin: String,
     pub expected_worker_model: String,
     pub enforce_pinned_model: ModelPin,
     pub verdicts_path: PathBuf,
     pub worker_key: String,
     pub router_key: String,
+    pub control_token: Option<String>,
     pub port_file: Option<PathBuf>,
     pub workflow_mode: WorkflowMode,
     pub require_plan_before_write: bool,
     pub consecutive_stop_escalate: u32,
-    pub acceptance_model: String,
-    pub acceptance_timeout: Duration,
-    pub acceptance_max_retries: u32,
     pub per_turn_judge: bool,
     pub enable_consult_tool: bool,
     pub enable_doc_tools: bool,
@@ -549,36 +501,31 @@ impl Settings {
         if file.worker_origin.trim().is_empty() || file.decisions_url.trim().is_empty() {
             anyhow::bail!("worker_origin and decisions_url must be set");
         }
-        if file.audit_timeout_ms == 0 || file.audit_timeout_ms > 120_000 {
-            anyhow::bail!("audit_timeout_ms must be between 1 and 120000");
+        if file.openrouter_origin.trim().is_empty() {
+            anyhow::bail!("openrouter_origin must be set");
         }
-        if file.audit_max_retries > 5 {
-            anyhow::bail!("audit_max_retries must be at most 5");
-        }
-        if file.audit_model.trim().is_empty() || file.openrouter_origin.trim().is_empty() {
-            anyhow::bail!("audit_model and openrouter_origin must be set");
-        }
-        if file.audit_model.contains("latest")
-            || file.model.contains("latest")
-            || file.acceptance_model.contains("latest")
-        {
+        if file.model.contains("latest") {
             anyhow::bail!("model ids must be pinned checkpoints, not a :latest alias");
-        }
-        if file.acceptance_timeout_ms == 0 || file.acceptance_timeout_ms > 120_000 {
-            anyhow::bail!("acceptance_timeout_ms must be between 1 and 120000");
-        }
-        if file.acceptance_max_retries > 5 {
-            anyhow::bail!("acceptance_max_retries must be at most 5");
         }
         if file.consecutive_stop_escalate == 0 {
             anyhow::bail!("consecutive_stop_escalate must be at least 1");
         }
-        if file.acceptance_model.trim().is_empty() {
-            anyhow::bail!("acceptance_model must be set");
-        }
         if file.course_check_interval_turns > 100 {
             anyhow::bail!("course_check_interval_turns must be at most 100");
         }
+        let control_token = match &cli.control_token_file {
+            Some(path) => {
+                let token = fs::read_to_string(path)
+                    .with_context(|| format!("cannot read control token file {}", path.display()))?
+                    .trim()
+                    .to_string();
+                if token.is_empty() {
+                    anyhow::bail!("control token file {} is empty", path.display());
+                }
+                Some(token)
+            }
+            None => None,
+        };
         Ok(Self {
             mode: file.mode,
             listen: listen_addr,
@@ -600,23 +547,17 @@ impl Settings {
             guard_fallback: file.guard_fallback,
             guard_timeout: Duration::from_millis(file.guard_timeout_ms),
             enable_jev_tool: file.enable_jev_tool,
-            audit_enabled: file.audit_enabled,
-            audit_model: file.audit_model,
-            audit_timeout: Duration::from_millis(file.audit_timeout_ms),
-            audit_max_retries: file.audit_max_retries,
             openrouter_origin: file.openrouter_origin,
             expected_worker_model: file.expected_worker_model,
             enforce_pinned_model: file.enforce_pinned_model,
             verdicts_path: file.verdicts_path.unwrap_or_else(default_verdicts_path),
             worker_key,
             router_key,
+            control_token,
             port_file: cli.port_file.clone(),
             workflow_mode: file.workflow_mode,
             require_plan_before_write: file.require_plan_before_write,
             consecutive_stop_escalate: file.consecutive_stop_escalate,
-            acceptance_model: file.acceptance_model,
-            acceptance_timeout: Duration::from_millis(file.acceptance_timeout_ms),
-            acceptance_max_retries: file.acceptance_max_retries,
             per_turn_judge: file.per_turn_judge,
             enable_consult_tool: file.enable_consult_tool,
             enable_doc_tools: file.enable_doc_tools,
@@ -647,23 +588,17 @@ impl Settings {
             guard_fallback: GuardFallback::FailOpen,
             guard_timeout: Duration::from_millis(2000),
             enable_jev_tool: true,
-            audit_enabled: false,
-            audit_model: "deepseek/deepseek-v4-pro".to_string(),
-            audit_timeout: Duration::from_millis(25000),
-            audit_max_retries: 2,
             openrouter_origin: "http://127.0.0.1:9".to_string(),
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
             verdicts_path: std::env::temp_dir().join("jev-proxy-test-verdicts.jsonl"),
             worker_key: "test-worker-key".to_string(),
             router_key: "test-router-key".to_string(),
+            control_token: None,
             port_file: None,
             workflow_mode: WorkflowMode::Off,
             require_plan_before_write: true,
             consecutive_stop_escalate: 3,
-            acceptance_model: "deepseek-v4-pro".into(),
-            acceptance_timeout: Duration::from_millis(25_000),
-            acceptance_max_retries: 2,
             // Production default: no Jev call on ordinary worker turns.
             per_turn_judge: false,
             enable_consult_tool: true,
@@ -766,11 +701,71 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn optional_live_config_parses() {
+        let Some(path) = std::env::var_os("JEV_LIVE_CONFIG") else {
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        Settings::from_file(
+            file,
+            &Cli {
+                listen: None,
+                upstream_proxy: None,
+                config: None,
+                port_file: None,
+                control_token_file: None,
+            },
+            "worker".into(),
+            "router".into(),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn rejects_a_secret_field_and_a_public_listen() {
         let err = toml::from_str::<FileConfig>("mode = \"shadow\"\napi_key = \"sk-secretvalue\"\n");
         assert!(err.is_err());
         assert!(parse_loopback("0.0.0.0:8080").is_err());
         assert!(parse_loopback("127.0.0.1:0").is_ok());
+    }
+
+    #[test]
+    fn control_token_file_is_read_and_empty_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("jev-proxy-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("control-token");
+        fs::write(&path, "session-secret-token\n").unwrap();
+        let cli = Cli {
+            listen: None,
+            upstream_proxy: None,
+            config: None,
+            port_file: None,
+            control_token_file: Some(path.clone()),
+        };
+        let settings = Settings::from_file(
+            FileConfig::default(),
+            &cli,
+            "worker".into(),
+            "router".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            settings.control_token.as_deref(),
+            Some("session-secret-token")
+        );
+
+        fs::write(&path, "  \n").unwrap();
+        let err = Settings::from_file(
+            FileConfig::default(),
+            &cli,
+            "worker".into(),
+            "router".into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -793,10 +788,6 @@ mod tests {
         assert_eq!(cfg.guard_fallback, GuardFallback::FailOpen);
         assert_eq!(cfg.guard_timeout_ms, 2000);
         assert!(cfg.enable_jev_tool);
-        assert!(cfg.audit_enabled);
-        assert_eq!(cfg.audit_model, "deepseek/deepseek-v4-pro");
-        assert_eq!(cfg.audit_timeout_ms, 25_000);
-        assert_eq!(cfg.audit_max_retries, 2);
         assert!(cfg.expected_worker_model.is_empty());
         assert_eq!(cfg.enforce_pinned_model, ModelPin::Warn);
         assert_eq!(cfg.openrouter_origin, "https://openrouter.ai/api");
@@ -825,6 +816,7 @@ mod tests {
                 upstream_proxy: None,
                 config: None,
                 port_file: None,
+                control_token_file: None,
             },
             "worker".into(),
             "router".into(),
@@ -845,6 +837,7 @@ mod tests {
                 upstream_proxy: None,
                 config: None,
                 port_file: None,
+                control_token_file: None,
             },
             "worker".into(),
             "router".into(),
@@ -877,6 +870,7 @@ mod tests {
                 upstream_proxy: None,
                 config: None,
                 port_file: None,
+                control_token_file: None,
             },
             "worker".into(),
             "router".into(),

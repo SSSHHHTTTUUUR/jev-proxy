@@ -922,6 +922,154 @@ async fn premature_gate_requires_verification_and_skips_approval_stops() {
 }
 
 #[tokio::test]
+async fn approved_plan_finishes_without_an_acceptance_gate() {
+    let origin = spawn_chat_origin().await;
+    let decisions = spawn_decisions(vec![
+        approved_choice(true, "covers the prompt"),
+        approved_choice(true, "plan covers it"),
+    ])
+    .await;
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Enforce);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = decisions;
+    settings.verdicts_path = verdict_path("no-acceptance");
+    let app = serve(settings).await;
+    let client = direct_client();
+    let requirements = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": "functional: add the helper"}),
+    )
+    .await;
+    assert_eq!(requirements["approved"], true, "{requirements}");
+    let plan = post_json(
+        &client,
+        &app,
+        "/jev/plan-review",
+        &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
+    )
+    .await;
+    assert_eq!(plan["approved"], true, "{plan}");
+
+    // Simulate a mutation and a passing verification through the workflow
+    // route, then finish with a plain stop. No acceptance instruction may
+    // replace the answer.
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({"tool": "edit", "mutated": true}),
+    )
+    .await;
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({
+            "tool": "bash",
+            "command": "cargo test",
+            "exit_code": 0
+        }),
+    )
+    .await;
+    let answer = post_stream(
+        &client,
+        &app,
+        &serde_json::json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": "implement the feature"}]
+        }),
+    )
+    .await;
+    assert!(answer.contains("worker-ok"), "{answer}");
+    assert!(
+        !answer.contains("jev_acceptance"),
+        "acceptance gate intercepts a staged turn again: {answer}"
+    );
+
+    // The handlers and their routes are gone; unknown `/jev/*` paths fall
+    // through to the upstream proxy, so assert on the router source.
+    let router = include_str!("../src/http.rs");
+    for removed in [
+        "route(\"/jev/audit\"",
+        "route(\"/jev/review\"",
+        "route(\"/jev/acceptance\"",
+        "route(\"/jev/accept\"",
+    ] {
+        assert!(
+            !router.contains(removed),
+            "route still registered: {removed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mutated_execute_streams_a_final_stop_straight_through() {
+    let origin = spawn_chat_origin().await;
+    let (decisions, judge_calls) = spawn_decisions_recording(vec![
+        approved_choice(true, "covers the prompt"),
+        approved_choice(true, "plan covers it"),
+    ])
+    .await;
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = decisions;
+    settings.tui_notice = TuiNotice::Off;
+    settings.verdicts_path = verdict_path("mutated-execute-stream");
+    let app = serve(settings).await;
+    let client = direct_client();
+    let requirements = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": "functional: add the helper"}),
+    )
+    .await;
+    assert_eq!(requirements["approved"], true, "{requirements}");
+    let plan = post_json(
+        &client,
+        &app,
+        "/jev/plan-review",
+        &serde_json::json!({"plan": "edit src/lib.rs and run cargo test"}),
+    )
+    .await;
+    assert_eq!(plan["approved"], true, "{plan}");
+
+    // Mutate without verifying: the removed acceptance gate intercepted this
+    // final stop in every mode, including shadow. The stream must now reach
+    // the client byte-identical with no buffered reviewer turn.
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({"tool": "edit", "mutated": true}),
+    )
+    .await;
+    let answer = post_stream(&client, &app, &edit_turn("implement the feature")).await;
+    assert_eq!(answer, chat_sse_body(), "stream was rewritten: {answer}");
+    assert!(!answer.contains("jev_accept"), "{answer}");
+    // Only the two approval decisions reached the judge: the final turn was
+    // neither audited nor accepted, and no reviewer checked the diff.
+    assert_eq!(
+        judge_calls.lock().await.len(),
+        2,
+        "the final Execute turn called the judge"
+    );
+
+    let finish = post_json(
+        &client,
+        &app,
+        "/jev/finish",
+        &serde_json::json!({"finish_reason": "stop", "has_tool_calls": false}),
+    )
+    .await;
+    assert_eq!(finish["intercept"], false, "{finish}");
+}
+
+#[tokio::test]
 async fn shadow_dirty_stop_stays_on_the_upstream_bytes() {
     let origin = spawn_chat_origin().await;
     let hang = spawn_hang().await;
@@ -1011,189 +1159,6 @@ async fn check_is_bounded_logged_and_undecidable_when_the_judge_hangs() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn claim_without_a_post_edit_verifier_blocks_before_the_auditor() {
-    let (origin, hits) = spawn_audit_origin("All tests pass.", vec![]).await;
-    let decisions = spawn_decisions(vec![verdict("continue", 0.1, 0.1, 0.1)]).await;
-    let proxy = spawn_forward_proxy().await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Enforce);
-    settings.decisions_url = format!("{decisions}/decisions");
-    settings.audit_enabled = true;
-    settings.audit_model = "audit-model".into();
-    settings.judge_timeout = Duration::from_millis(800);
-    settings.verdicts_path = verdict_path("audit-claim");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let stopped = post_stream(&client, &app, &edit_turn("implement the helper")).await;
-    assert!(
-        stopped.contains("claimed verification"),
-        "pre-check did not replace the draft: {stopped}"
-    );
-    assert!(!stopped.contains("All tests pass"), "{stopped}");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-    let finish = post_json(
-        &client,
-        &app,
-        "/jev/finish",
-        &serde_json::json!({"finish_reason": "stop", "has_tool_calls": false}),
-    )
-    .await;
-    assert_eq!(finish["intercept"], true);
-    assert!(finish["instruction"]
-        .as_str()
-        .unwrap_or("")
-        .contains("cargo test"));
-}
-
-#[tokio::test]
-async fn auditor_fail_then_pass_delivers_only_after_the_fix() {
-    let fail = auditor_json(
-        "FAIL",
-        "stub_or_cheat",
-        "helper returns a hardcoded 1",
-        "replace the hardcoded stub in helper",
-    );
-    let pass = r#"{"verdict":"PASS","summary":"ok","findings":[]}"#.to_string();
-    let (origin, hits) = spawn_audit_origin("worker-ok", vec![fail, pass]).await;
-    let decisions = spawn_decisions(vec![verdict("continue", 0.1, 0.1, 0.1)]).await;
-    let proxy = spawn_forward_proxy().await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Advisory);
-    settings.decisions_url = format!("{decisions}/decisions");
-    settings.audit_enabled = true;
-    settings.audit_model = "audit-model".into();
-    settings.audit_max_retries = 2;
-    settings.judge_timeout = Duration::from_millis(800);
-    settings.audit_timeout = Duration::from_millis(800);
-    settings.verdicts_path = verdict_path("audit-stub");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let first = post_stream(&client, &app, &edit_turn("implement the helper")).await;
-    assert!(
-        first.contains("replace the hardcoded stub in helper"),
-        "{first}"
-    );
-    assert!(first.contains("stub_or_cheat"), "{first}");
-    assert!(!first.contains("worker-ok"), "{first}");
-    let mut follow = edit_turn("implement the helper");
-    follow["messages"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"role": "user", "content": "status"}));
-    let second = post_stream(&client, &app, &follow).await;
-    assert!(second.contains("worker-ok"), "{second}");
-    assert!(!second.contains("stub_or_cheat"), "{second}");
-    assert_eq!(hits.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn auditor_fail_stops_at_the_retry_bound() {
-    let fail = auditor_json(
-        "FAIL",
-        "stub_or_cheat",
-        "helper returns a hardcoded 1",
-        "replace the hardcoded stub in helper",
-    );
-    let (origin, hits) =
-        spawn_audit_origin("worker-ok", vec![fail.clone(), fail.clone(), fail]).await;
-    let decisions = spawn_decisions(vec![verdict("continue", 0.1, 0.1, 0.1)]).await;
-    let proxy = spawn_forward_proxy().await;
-    let log = verdict_path("audit-bound");
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Advisory);
-    settings.decisions_url = format!("{decisions}/decisions");
-    settings.audit_enabled = true;
-    settings.audit_model = "audit-model".into();
-    settings.audit_max_retries = 2;
-    settings.judge_timeout = Duration::from_millis(800);
-    settings.audit_timeout = Duration::from_millis(800);
-    settings.verdicts_path = log.clone();
-    let app = serve(settings).await;
-    let client = direct_client();
-    let mut body = edit_turn("implement the helper");
-    let first = post_stream(&client, &app, &body).await;
-    assert!(
-        first.contains("replace the hardcoded stub in helper"),
-        "{first}"
-    );
-    assert!(!first.contains("AUDIT FAILED"), "{first}");
-    body["messages"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"role": "user", "content": "again"}));
-    let second = post_stream(&client, &app, &body).await;
-    assert!(
-        second.contains("replace the hardcoded stub in helper"),
-        "{second}"
-    );
-    assert!(!second.contains("AUDIT FAILED"), "{second}");
-    body["messages"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"role": "user", "content": "third"}));
-    let third = post_stream(&client, &app, &body).await;
-    assert!(
-        third.contains("[jev: AUDIT FAILED after 2/2 attempts]"),
-        "{third}"
-    );
-    assert!(third.contains("worker-ok"), "{third}");
-    assert_eq!(hits.load(Ordering::SeqCst), 3);
-    body["messages"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!({"role": "user", "content": "fourth"}));
-    let fourth = post_stream(&client, &app, &body).await;
-    assert!(
-        fourth.contains("[jev: AUDIT FAILED after 2/2 attempts]"),
-        "{fourth}"
-    );
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        3,
-        "closed episode called the auditor again"
-    );
-    let lines = wait_for_verdicts(&log, 1).await;
-    assert!(lines.iter().any(|line| {
-        line["hook"] == "audit" && line["verdict"] == "FAIL" && line["audit_model"] == "audit-model"
-    }));
-}
-
-#[tokio::test]
-async fn read_only_and_approval_stops_skip_the_audit() {
-    let (origin, hits) = spawn_audit_origin(
-        "worker-ok",
-        vec![auditor_json("FAIL", "unverified", "no", "fix")],
-    )
-    .await;
-    let decisions = spawn_decisions(vec![verdict("stop", 0.1, 0.1, 0.95)]).await;
-    let proxy = spawn_forward_proxy().await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Enforce);
-    settings.decisions_url = format!("{decisions}/decisions");
-    settings.audit_enabled = true;
-    settings.audit_model = "audit-model".into();
-    settings.judge_timeout = Duration::from_millis(800);
-    settings.verdicts_path = verdict_path("audit-quiet");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let audit = post_stream(&client, &app, &edit_turn("read-only audit of the parser")).await;
-    assert!(audit.contains("worker-ok"), "{audit}");
-    let mut approval_settings = Settings::for_test(&proxy, &origin, Mode::Enforce);
-    approval_settings.decisions_url = format!("{decisions}/decisions");
-    approval_settings.audit_enabled = true;
-    approval_settings.audit_model = "audit-model".into();
-    approval_settings.judge_timeout = Duration::from_millis(800);
-    approval_settings.verdicts_path = verdict_path("audit-approval");
-    let approval_app = serve(approval_settings).await;
-    let approval = post_stream(
-        &client,
-        &approval_app,
-        &edit_turn("implement the feature but stop for approval"),
-    )
-    .await;
-    assert!(approval.contains("worker-ok"), "{approval}");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1375,92 +1340,6 @@ async fn slash_model_ids_use_the_openrouter_origin() {
     assert!(worker_seen
         .iter()
         .any(|body| body.contains("deepseek-v4-pro")));
-}
-
-fn auditor_json(verdict: &str, category: &str, detail: &str, required_fix: &str) -> String {
-    serde_json::json!({
-        "verdict": verdict,
-        "summary": "audit",
-        "findings": [{"category": category, "detail": detail, "required_fix": required_fix}]
-    })
-    .to_string()
-}
-
-async fn spawn_audit_origin(
-    worker: &'static str,
-    audits: Vec<String>,
-) -> (String, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let hits = Arc::new(AtomicUsize::new(0));
-    let next = Arc::clone(&hits);
-    let audits = Arc::new(audits);
-    let app = Router::new().fallback(any(move |req: Request| {
-        let next = Arc::clone(&next);
-        let audits = Arc::clone(&audits);
-        async move {
-            let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
-                .await
-                .unwrap_or_default();
-            let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            if value.get("model").and_then(|item| item.as_str()) == Some("audit-model") {
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                let content = audits
-                    .get(index)
-                    .or_else(|| audits.last())
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        r#"{"verdict":"PASS","summary":"ok","findings":[]}"#.to_string()
-                    });
-                let payload = serde_json::json!({
-                    "id": "audit",
-                    "object": "chat.completion",
-                    "model": "audit-upstream",
-                    "choices": [{
-                        "index": 0,
-                        "message": {"role": "assistant", "content": content},
-                        "finish_reason": "stop"
-                    }]
-                });
-                return (
-                    StatusCode::OK,
-                    [
-                        ("content-type", "application/json"),
-                        ("connection", "close"),
-                    ],
-                    payload.to_string(),
-                );
-            }
-            let first = serde_json::json!({
-                "id": "chatcmpl-up",
-                "object": "chat.completion.chunk",
-                "model": "upstream-model",
-                "choices": [{
-                    "index": 0,
-                    "delta": {"role": "assistant", "content": worker},
-                    "finish_reason": null
-                }]
-            });
-            let finish = serde_json::json!({
-                "id": "chatcmpl-up",
-                "object": "chat.completion.chunk",
-                "model": "upstream-model",
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
-            });
-            (
-                StatusCode::OK,
-                [
-                    ("content-type", "text/event-stream"),
-                    ("connection", "close"),
-                ],
-                format!("data: {first}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
-            )
-        }
-    }));
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    (format!("http://{addr}"), hits)
 }
 
 fn edit_turn(goal: &str) -> serde_json::Value {
@@ -1723,6 +1602,85 @@ async fn staged_plan_gates_writes_until_both_approvals() {
 }
 
 #[tokio::test]
+async fn approvals_send_separate_bounded_state_fields() {
+    let origin = spawn_chat_origin().await;
+    let proxy = spawn_forward_proxy().await;
+    let (decisions, bodies) = spawn_decisions_recording(vec![approved_choice(true, "ok")]).await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = decisions;
+    settings.tui_notice = TuiNotice::Off;
+    settings.verdicts_path = verdict_path("approval-state");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let user_prompt = "g".repeat(9000);
+    let _ = post_stream(
+        &client,
+        &app,
+        &serde_json::json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": user_prompt}]
+        }),
+    )
+    .await;
+
+    let requirements = "r".repeat(9000);
+    let rejected = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": requirements}),
+    )
+    .await;
+    assert_eq!(rejected["approved"], true, "{rejected}");
+
+    let plan = "p".repeat(9000);
+    let approved = post_json(
+        &client,
+        &app,
+        "/jev/plan",
+        &serde_json::json!({"plan": plan}),
+    )
+    .await;
+    assert_eq!(approved["approved"], true, "{approved}");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    let requirements_state = &bodies[0]["state"];
+    assert_eq!(
+        requirements_state["pinned_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .len(),
+        8000
+    );
+    assert_eq!(
+        requirements_state["requirements"]
+            .as_str()
+            .unwrap_or("")
+            .len(),
+        8000
+    );
+    assert!(requirements_state.get("submission").is_none());
+
+    let plan_state = &bodies[1]["state"];
+    assert_eq!(
+        plan_state["pinned_prompt"].as_str().unwrap_or("").len(),
+        4000
+    );
+    assert_eq!(
+        plan_state["approved_requirements"]
+            .as_str()
+            .unwrap_or("")
+            .len(),
+        6000
+    );
+    assert_eq!(plan_state["plan"].as_str().unwrap_or("").len(), 8000);
+    assert!(plan_state.get("submission").is_none());
+}
+
+#[tokio::test]
 async fn rejection_without_a_reason_returns_concrete_feedback() {
     let proxy = spawn_forward_proxy().await;
     // The Decisions API answers `no` but never populates the reason.
@@ -1740,8 +1698,8 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
         }),
     ])
     .await;
-    // The acceptance model supplies the missing explanation as bullets.
-    let (origin, hits) = spawn_accept_origin(vec![
+    // The review model supplies the missing explanation as bullets.
+    let (origin, hits, _sessions) = spawn_review_origin(vec![
         chat_text_body("- the requirements never state how the helper is verified"),
         chat_text_body("- the plan has no step for the edge case"),
     ])
@@ -1789,7 +1747,7 @@ async fn rejection_without_a_reason_returns_concrete_feedback() {
     assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     // A populated reason is used verbatim, the noul lands in the feedback
-    // for debugging, and no extra acceptance call is spent.
+    // for debugging, and no extra review call is spent.
     let explained = post_json(
         &client,
         &app,
@@ -1811,13 +1769,13 @@ async fn rejection_feedback_falls_back_when_the_model_hangs() {
         "answers": {"approved": {"type": "choice", "choice": "no"}}
     })])
     .await;
-    // The acceptance model never answers: the structured fallback must
+    // The review model never answers: the structured fallback must
     // still tell the worker what to check.
     let hang = spawn_hang().await;
     let mut settings = Settings::for_test(&proxy, &hang, Mode::Shadow);
     settings.workflow_mode = WorkflowMode::Staged;
     settings.decisions_url = decisions;
-    settings.acceptance_timeout = Duration::from_millis(200);
+    settings.judge_timeout = Duration::from_millis(200);
     settings.verdicts_path = verdict_path("reject-fallback");
     let app = serve(settings).await;
     let rejected = post_json(
@@ -1835,6 +1793,103 @@ async fn rejection_feedback_falls_back_when_the_model_hangs() {
     );
     assert!(feedback.contains("functional items"), "{rejected}");
     assert!(feedback.contains("jev_requirements"), "{rejected}");
+}
+
+#[tokio::test]
+async fn review_posts_forward_the_worker_session_header() {
+    let proxy = spawn_forward_proxy().await;
+    let decisions = spawn_decisions(vec![serde_json::json!({
+        "answers": {"approved": {"type": "choice", "choice": "no"}}
+    })])
+    .await;
+    let (origin, hits, sessions) =
+        spawn_review_origin(vec![chat_text_body("- add a verification step")]).await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = decisions;
+    settings.verdicts_path = verdict_path("review-session");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    // A worker turn supplies the session id the proxy should reuse for the
+    // stateless review call.
+    let worker = client
+        .post(format!("{app}/chat/completions"))
+        .header("authorization", "Bearer client-placeholder")
+        .header("x-opencode-session", "sess-review-42")
+        .json(&serde_json::json!({
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(worker.status(), StatusCode::OK);
+
+    let rejected = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": "functional: add a helper"}),
+    )
+    .await;
+    assert_eq!(rejected["approved"], false, "{rejected}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let seen = sessions.lock().await;
+    assert_eq!(
+        seen.last().and_then(|session| session.as_deref()),
+        Some("sess-review-42"),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn control_requires_the_configured_session_token() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.control_token = Some("test-control-token".to_string());
+    settings.verdicts_path = verdict_path("control-auth");
+    let app = serve(settings).await;
+    let client = direct_client();
+    let body = serde_json::json!({"command": "off"});
+
+    let missing = client
+        .post(format!("{app}/jev/control"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+
+    let wrong = client
+        .post(format!("{app}/jev/control"))
+        .header("x-jev-control-token", "not-the-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+
+    let allowed = client
+        .post(format!("{app}/jev/control"))
+        .header("x-jev-control-token", "test-control-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let control: serde_json::Value = allowed.json().await.unwrap();
+    assert_eq!(control["bypass"], true, "{control}");
+
+    let bearer = client
+        .post(format!("{app}/jev/control"))
+        .header("authorization", "Bearer test-control-token")
+        .json(&serde_json::json!({"command": "on"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer.status(), StatusCode::OK);
+    let control: serde_json::Value = bearer.json().await.unwrap();
+    assert_eq!(control["bypass"], false, "{control}");
 }
 
 #[tokio::test]
@@ -2250,7 +2305,6 @@ async fn reaim_regoals_and_relocks_writes() {
     )
     .await;
     assert_eq!(status["triage"], "staged", "{status}");
-    assert_eq!(status["acceptance_attempts"], 0, "{status}");
 }
 
 #[tokio::test]
@@ -2363,143 +2417,6 @@ async fn consult_answers_each_kind_and_fails_open() {
 }
 
 #[tokio::test]
-async fn review_catches_stubs_and_acceptance_honors_a_passed_review() {
-    let proxy = spawn_forward_proxy().await;
-    // Flow 1: the review finds a stub, the acceptance (dirty, then clean)
-    // re-runs both model checks because no review PASS was recorded.
-    let (origin, hits) = spawn_accept_origin(vec![
-        accept_body(
-            "FAIL",
-            "stub_or_cheat",
-            "helper returns 1",
-            "Implement the edge case.",
-        ),
-        accept_body("PASS", "unverified", "", ""),
-        accept_body("PASS", "unverified", "", ""),
-    ])
-    .await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
-    settings.workflow_mode = WorkflowMode::Staged;
-    settings.acceptance_max_retries = 2;
-    settings.verdicts_path = verdict_path("review-stub");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let _ = post_json(
-        &client,
-        &app,
-        "/jev/post-execute",
-        &serde_json::json!({"tool": "edit", "mutated": true}),
-    )
-    .await;
-    let review = post_json(
-        &client,
-        &app,
-        "/jev/review",
-        &serde_json::json!({"note": "implemented the helper"}),
-    )
-    .await;
-    assert_eq!(review["verdict"], "FAIL", "{review}");
-    let findings = review["findings"].as_array().cloned().unwrap_or_default();
-    assert!(
-        findings
-            .iter()
-            .any(|finding| finding["category"] == "stub_or_cheat"
-                && finding["detail"]
-                    .as_str()
-                    .unwrap_or("")
-                    .contains("helper returns 1")),
-        "{review}"
-    );
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    // The dirty-tree block is deterministic and spends no model call.
-    let dirty = post_json(
-        &client,
-        &app,
-        "/jev/accept",
-        &serde_json::json!({"summary": "done"}),
-    )
-    .await;
-    assert_eq!(dirty["pass"], false, "{dirty}");
-    assert!(
-        dirty["feedback"]
-            .as_str()
-            .unwrap_or("")
-            .contains("verification"),
-        "{dirty}"
-    );
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-
-    let _ = post_json(
-        &client,
-        &app,
-        "/jev/post-execute",
-        &serde_json::json!({
-            "tool": "bash", "command": "cargo test", "exit_code": 0, "output_tail": "ok"
-        }),
-    )
-    .await;
-    let accepted = post_json(
-        &client,
-        &app,
-        "/jev/acceptance",
-        &serde_json::json!({"summary": "edge case implemented"}),
-    )
-    .await;
-    assert_eq!(accepted["pass"], true, "{accepted}");
-    assert_eq!(accepted["stage"], "done", "{accepted}");
-    // Review (1) plus per-requirement and diff acceptance checks (2).
-    assert_eq!(hits.load(Ordering::SeqCst), 3, "{accepted}");
-
-    // Flow 2: a PASS review since the last edit lets acceptance run only
-    // the per-requirement check (review + one acceptance call).
-    let (pass_origin, pass_hits) =
-        spawn_accept_origin(vec![accept_body("PASS", "unverified", "", "")]).await;
-    let mut pass_settings = Settings::for_test(&proxy, &pass_origin, Mode::Shadow);
-    pass_settings.workflow_mode = WorkflowMode::Staged;
-    pass_settings.verdicts_path = verdict_path("review-pass");
-    let pass_app = serve(pass_settings).await;
-    let _ = post_json(
-        &client,
-        &pass_app,
-        "/jev/post-execute",
-        &serde_json::json!({"tool": "edit", "mutated": true}),
-    )
-    .await;
-    let _ = post_json(
-        &client,
-        &pass_app,
-        "/jev/post-execute",
-        &serde_json::json!({
-            "tool": "bash", "command": "cargo test", "exit_code": 0, "output_tail": "ok"
-        }),
-    )
-    .await;
-    let passed_review = post_json(
-        &client,
-        &pass_app,
-        "/jev/review",
-        &serde_json::json!({"note": "implemented"}),
-    )
-    .await;
-    assert_eq!(passed_review["verdict"], "PASS", "{passed_review}");
-    let passed = post_json(
-        &client,
-        &pass_app,
-        "/jev/acceptance",
-        &serde_json::json!({"summary": "edge case implemented"}),
-    )
-    .await;
-    assert_eq!(passed["pass"], true, "{passed}");
-    assert_eq!(passed["stage"], "done", "{passed}");
-    assert_eq!(
-        pass_hits.load(Ordering::SeqCst),
-        2,
-        "a passed review must skip the acceptance diff review: {passed}"
-    );
-}
-
-#[tokio::test]
 async fn doc_tools_are_gated_bounded_and_fail_open() {
     let proxy = spawn_forward_proxy().await;
     // Disabled by default.
@@ -2517,7 +2434,7 @@ async fn doc_tools_are_gated_bounded_and_fail_open() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
     }
 
-    let (origin, _hits) = spawn_accept_origin(vec![accept_body(
+    let (origin, _hits, _sessions) = spawn_review_origin(vec![review_body(
         "FAIL",
         "fabricated_claim",
         "the citation does not exist",
@@ -2526,7 +2443,7 @@ async fn doc_tools_are_gated_bounded_and_fail_open() {
     .await;
     let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
     settings.enable_doc_tools = true;
-    settings.acceptance_timeout = Duration::from_millis(800);
+    settings.judge_timeout = Duration::from_millis(800);
     settings.verdicts_path = verdict_path("doc-on");
     let app = serve(settings).await;
     let excerpt = "The parser handles all edge cases. See Smith (2020).";
@@ -2573,7 +2490,7 @@ async fn doc_tools_are_gated_bounded_and_fail_open() {
     let hang = spawn_hang().await;
     let mut hanging = Settings::for_test(&proxy, &hang, Mode::Shadow);
     hanging.enable_doc_tools = true;
-    hanging.acceptance_timeout = Duration::from_millis(200);
+    hanging.judge_timeout = Duration::from_millis(200);
     hanging.verdicts_path = verdict_path("doc-hang");
     let hang_app = serve(hanging).await;
     let skipped = post_json(
@@ -2612,6 +2529,403 @@ async fn jev_config_reports_the_tool_flags() {
     assert_eq!(config["mode"], "shadow", "{config}");
 }
 
+#[tokio::test]
+async fn enforce_edit_cleared_by_post_execute_and_reset() {
+    let origin = spawn_chat_origin().await;
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Enforce);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.tui_notice = TuiNotice::Off;
+    settings.verdicts_path = verdict_path("enforce-post-exec-clear");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    // Edit in messages marks dirty -> final stop is intercepted.
+    let mut edit_msg = edit_turn("implement the helper");
+    let blocked = post_stream(&client, &app, &edit_msg).await;
+    assert!(
+        blocked.contains("Do not report this task done yet"),
+        "{blocked}"
+    );
+
+    // Passing verifier via /jev/post-execute clears the unified dirty flag.
+    let verified = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({
+            "tool": "bash",
+            "command": "cargo test",
+            "mutated": false,
+            "exit_code": 0
+        }),
+    )
+    .await;
+    assert!(verified["steer"].is_null(), "{verified}");
+
+    let status = post_json(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+    )
+    .await;
+    assert_eq!(status["dirty"], false, "{status}");
+
+    edit_msg["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role": "user", "content": "now finish"}));
+    let done = post_stream(&client, &app, &edit_msg).await;
+    assert!(
+        done.contains("worker-ok"),
+        "trapped in completion gate: {done}"
+    );
+
+    // New edit dirties again, and /jev reset clears it even when append-only
+    // chat continues.
+    edit_msg["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "edit-2",
+                "type": "function",
+                "function": {"name": "edit", "arguments": "{\"path\":\"src/main.rs\"}"}
+            }]
+        }));
+    let dirty_again = post_stream(&client, &app, &edit_msg).await;
+    assert!(
+        dirty_again.contains("Do not report this task done yet"),
+        "{dirty_again}"
+    );
+
+    let reset = post_json(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "reset"}),
+    )
+    .await;
+    assert_eq!(reset["dirty"], false, "{reset}");
+    assert_eq!(reset["stage"], "idle", "{reset}");
+
+    edit_msg["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"role": "user", "content": "just answer"}));
+    let after_reset = post_stream(&client, &app, &edit_msg).await;
+    assert!(
+        after_reset.contains("worker-ok"),
+        "reset left gate armed: {after_reset}"
+    );
+}
+
+#[tokio::test]
+async fn advisory_without_per_turn_judge_streams_dirty_turn_without_buffering() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let origin = spawn_origin(Arc::clone(&seen), Arc::clone(&release)).await;
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Advisory);
+    settings.per_turn_judge = false;
+    settings.verdicts_path = verdict_path("advisory-stream");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let mut response = client
+        .post(format!("{app}/chat/completions"))
+        .header("authorization", "Bearer client-placeholder")
+        .json(&edit_turn("implement the feature"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    // First chunk must arrive before `release.notify_one()` (no full-body buffering).
+    let first = tokio::time::timeout(Duration::from_millis(800), response.chunk())
+        .await
+        .expect("stream buffered instead of streaming")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.as_ref(), b"data: one\n\n");
+    release.notify_one();
+    let second = response.chunk().await.unwrap().unwrap();
+    assert_eq!(second.as_ref(), b"data: two\n\n");
+}
+
+#[tokio::test]
+async fn pre_execute_blocks_secret_paths_on_fs_tools_even_after_jev_off() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.verdicts_path = verdict_path("pre-exec-fs");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "off"}),
+    )
+    .await;
+
+    for body in [
+        serde_json::json!({"tool": "read", "paths": ["~/.ssh"]}),
+        serde_json::json!({"tool": "read", "path": "/etc/sing-box/config.json"}),
+        serde_json::json!({"tool": "edit", "args": {"file_path": "~/.config/dsh/openrouter-api-key"}}),
+        serde_json::json!({"tool": "write", "args": {"filePath": "/tmp/my_api_key"}}),
+        serde_json::json!({"tool": "grep", "paths": ["~/.ssh/id_rsa"]}),
+        serde_json::json!({"tool": "glob", "args": {"glob": "~/.ssh/*"}}),
+        serde_json::json!({"tool": "read_image", "paths": ["/etc/sing-box/ca.png"]}),
+    ] {
+        let gate = post_json(&client, &app, "/jev/pre-execute", &body).await;
+        assert_eq!(gate["action"], "deny", "missed secret FS block for {body}");
+    }
+
+    let safe_grep = post_json(
+        &client,
+        &app,
+        "/jev/pre-execute",
+        &serde_json::json!({
+            "tool": "grep",
+            "paths": ["src/"],
+            "args": {"pattern": "api-key", "path": "src/"}
+        }),
+    )
+    .await;
+    assert_eq!(safe_grep["action"], "allow", "{safe_grep}");
+}
+
+#[tokio::test]
+async fn verdicts_log_is_0600_and_redacts_signals_and_tools() {
+    let origin = spawn_plain_origin().await;
+    let proxy = spawn_forward_proxy().await;
+    let log = verdict_path("log-redact-0600");
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Enforce);
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let body = serde_json::json!({
+        "stream": true,
+        "messages": [
+            {"role": "user", "content": "inspect"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "1", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"grep sk-secret12345678 src/lib.rs\"}"}
+                }]
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "2", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"grep sk-secret12345678 src/lib.rs\"}"}
+                }]
+            },
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "3", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"grep sk-secret12345678 src/lib.rs\"}"}
+                }]
+            }
+        ]
+    });
+    let _ = post_stream(&client, &app, &body).await;
+    let lines = wait_for_verdicts(&log, 1).await;
+    let raw_log = std::fs::read_to_string(&log).unwrap();
+    assert!(!raw_log.contains("sk-secret12345678"), "{raw_log}");
+    assert!(raw_log.contains("[redacted]"), "{lines:?}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "verdicts.jsonl mode was {mode:o}");
+    }
+}
+
+#[tokio::test]
+async fn jev_requirements_and_plan_validate_bounds_and_ignore_empty_pinned_prompt() {
+    let proxy = spawn_forward_proxy().await;
+    let (decisions, bodies) = spawn_decisions_recording(vec![
+        approved_choice(false, "missing stuff"),
+        approved_choice(true, "ok"),
+    ])
+    .await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = decisions;
+    settings.verdicts_path = verdict_path("req-plan-bounds");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    for (path, payload) in [
+        (
+            "/jev/requirements",
+            serde_json::json!({"requirements": "   "}),
+        ),
+        (
+            "/jev/requirements",
+            serde_json::json!({"requirements": "x".repeat(16385)}),
+        ),
+        ("/jev/plan", serde_json::json!({"plan": ""})),
+        ("/jev/plan", serde_json::json!({"plan": "x".repeat(16385)})),
+    ] {
+        let resp = client
+            .post(format!("{app}{path}"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    let req = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": "my submitted requirements"}),
+    )
+    .await;
+    assert_eq!(req["approved"], false);
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": "approved requirements"}),
+    )
+    .await;
+    let recorded = bodies.lock().await;
+    assert_eq!(recorded[0]["state"]["pinned_prompt"], "");
+    assert_eq!(recorded[1]["state"]["pinned_prompt"], "");
+}
+
+#[tokio::test]
+async fn epoch_discards_stale_inflight_triage_on_reaim_and_reset() {
+    let proxy = spawn_forward_proxy().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered_tx = Arc::clone(&entered);
+    let release_rx = Arc::clone(&release);
+    tokio::spawn(async move {
+        let app = Router::new().fallback(any(move |_req: Request| {
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            async move {
+                entered_tx.notify_one();
+                release_rx.notified().await;
+                (
+                    StatusCode::OK,
+                    [("content-type", "application/json")],
+                    triage_choice("trivial", "fast edit").to_string(),
+                )
+            }
+        }));
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = format!("http://{addr}/decisions");
+    settings.verdicts_path = verdict_path("epoch-race");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let app_clone = app.clone();
+    let client_clone = client.clone();
+    let triage_task = tokio::spawn(async move {
+        post_json(
+            &client_clone,
+            &app_clone,
+            "/jev/triage",
+            &serde_json::json!({"task_summary": "old goal"}),
+        )
+        .await
+    });
+    entered.notified().await;
+    // Reaim mid-flight; stale `trivial` triage must not unlock Execute!
+    let reaim = post_json(
+        &client,
+        &app,
+        "/jev/reaim",
+        &serde_json::json!({"new_goal": "pivoted goal"}),
+    )
+    .await;
+    assert_eq!(reaim["stage"], "requirements");
+    release.notify_one();
+    let stale = triage_task.await.unwrap();
+    assert_eq!(stale["stage"], "requirements", "{stale}");
+    let status = post_json(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+    )
+    .await;
+    assert_eq!(status["stage"], "requirements", "{status}");
+
+    // Also verify post-execute ignores naive mutated=true on read-only shell commands.
+    let _ = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({"tool": "bash", "command": "ls 2>/dev/null", "mutated": true}),
+    )
+    .await;
+    let status2 = post_json(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+    )
+    .await;
+    assert_eq!(status2["dirty"], false, "{status2}");
+}
+
+#[tokio::test]
+async fn get_models_does_not_overwrite_pin_notice_or_request_meta() {
+    let origin = spawn_chat_origin().await;
+    let proxy = spawn_forward_proxy().await;
+    let log = verdict_path("models-meta");
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
+    settings.expected_worker_model = "deepseek-v4.1-flash".into();
+    settings.enforce_pinned_model = ModelPin::Warn;
+    settings.tui_notice = TuiNotice::All;
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let _ = client.get(format!("{app}/models")).send().await.unwrap();
+    let res = post_stream(
+        &client,
+        &app,
+        &serde_json::json!({
+            "stream": true,
+            "model": "glm-5.3",
+            "reasoning_effort": "high",
+            "messages": [{"role": "user", "content": "audit"}]
+        }),
+    )
+    .await;
+    assert!(res.contains("not the pinned checkpoint"), "{res}");
+    // Concurrent/subsequent non-checkpoint GET /models must not clear metadata.
+    let _ = client.get(format!("{app}/models")).send().await.unwrap();
+    let lines = wait_for_verdicts(&log, 1).await;
+    assert_eq!(lines[0]["requested_model"], "glm-5.3");
+    assert_eq!(lines[0]["reasoning_effort"], "high");
+}
+
 fn triage_choice(classification: &str, reason: &str) -> serde_json::Value {
     serde_json::json!({
         "answers": {
@@ -2626,243 +2940,6 @@ fn course_choice(alignment: &str, reason: &str) -> serde_json::Value {
             "alignment": {"type": "choice", "choice": alignment, "reason": reason}
         }
     })
-}
-
-#[tokio::test]
-async fn accept_blocks_a_dirty_tree_then_fail_and_pass() {
-    let proxy = spawn_forward_proxy().await;
-    let (origin, hits) = spawn_accept_origin(vec![
-        accept_body(
-            "FAIL",
-            "stub_or_cheat",
-            "helper returns 1",
-            "Implement the edge case.",
-        ),
-        accept_body(
-            "FAIL",
-            "stub_or_cheat",
-            "helper returns 1",
-            "Implement the edge case.",
-        ),
-        accept_body("PASS", "unverified", "", ""),
-        accept_body("PASS", "unverified", "", ""),
-    ])
-    .await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
-    settings.workflow_mode = WorkflowMode::Staged;
-    settings.acceptance_max_retries = 2;
-    settings.verdicts_path = verdict_path("accept-pass");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let _ = post_json(
-        &client,
-        &app,
-        "/jev/post-execute",
-        &serde_json::json!({
-            "tool": "edit", "mutated": true
-        }),
-    )
-    .await;
-    let dirty = post_json(
-        &client,
-        &app,
-        "/jev/accept",
-        &serde_json::json!({
-            "summary": "done"
-        }),
-    )
-    .await;
-    assert_eq!(dirty["pass"], false, "{dirty}");
-    assert!(
-        dirty["feedback"]
-            .as_str()
-            .unwrap_or("")
-            .contains("verification"),
-        "{dirty}"
-    );
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
-
-    let _ = post_json(
-        &client,
-        &app,
-        "/jev/post-execute",
-        &serde_json::json!({
-            "tool": "bash", "command": "cargo test", "exit_code": 0, "output_tail": "ok"
-        }),
-    )
-    .await;
-    let failed = post_json(
-        &client,
-        &app,
-        "/jev/accept",
-        &serde_json::json!({
-            "summary": "implemented"
-        }),
-    )
-    .await;
-    assert_eq!(failed["pass"], false, "{failed}");
-    assert!(
-        failed["feedback"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Implement the edge case"),
-        "{failed}"
-    );
-    assert_eq!(failed["stage"], "execute");
-
-    let passed = post_json(
-        &client,
-        &app,
-        "/jev/accept",
-        &serde_json::json!({
-            "summary": "edge case implemented"
-        }),
-    )
-    .await;
-    assert_eq!(passed["pass"], true, "{passed}");
-    assert_eq!(passed["stage"], "done");
-}
-
-#[tokio::test]
-async fn accept_stops_after_the_retry_bound() {
-    let proxy = spawn_forward_proxy().await;
-    let (origin, hits) = spawn_accept_origin(vec![accept_body(
-        "FAIL",
-        "stub_or_cheat",
-        "still a stub",
-        "Replace the stub.",
-    )])
-    .await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
-    settings.workflow_mode = WorkflowMode::Staged;
-    settings.acceptance_max_retries = 2;
-    settings.verdicts_path = verdict_path("accept-bound");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let mut last = serde_json::json!({});
-    for _ in 0..3 {
-        last = post_json(
-            &client,
-            &app,
-            "/jev/accept",
-            &serde_json::json!({"summary": "done"}),
-        )
-        .await;
-    }
-    assert!(
-        last["feedback"]
-            .as_str()
-            .unwrap_or("")
-            .contains("[jev: ACCEPTANCE FAILED after 2/2 attempts]"),
-        "{last}"
-    );
-    assert_eq!(last["allow_completion"], true, "{last}");
-    let calls = hits.load(Ordering::SeqCst);
-    let again = post_json(
-        &client,
-        &app,
-        "/jev/accept",
-        &serde_json::json!({"summary": "done again"}),
-    )
-    .await;
-    assert_eq!(
-        hits.load(Ordering::SeqCst),
-        calls,
-        "closed acceptance called the model again: {again}"
-    );
-    assert!(
-        again["feedback"]
-            .as_str()
-            .unwrap_or("")
-            .contains("ACCEPTANCE FAILED"),
-        "{again}"
-    );
-}
-
-#[tokio::test]
-async fn read_only_idle_turn_skips_plan_and_acceptance() {
-    let origin = spawn_chat_origin().await;
-    let decisions = spawn_decisions(vec![verdict("continue", 0.0, 0.0, 0.0)]).await;
-    let proxy = spawn_forward_proxy().await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
-    settings.workflow_mode = WorkflowMode::Staged;
-    settings.decisions_url = decisions;
-    settings.tui_notice = TuiNotice::Off;
-    settings.verdicts_path = verdict_path("idle-qa");
-    let app = serve(settings).await;
-    let text = post_stream(
-        &direct_client(),
-        &app,
-        &serde_json::json!({
-            "stream": true,
-            "model": "deepseek-v4.1-flash",
-            "messages": [{"role": "user", "content": "What does this function do?"}]
-        }),
-    )
-    .await;
-    assert!(text.contains("worker-ok"), "{text}");
-    assert!(!text.contains("jev_accept"), "{text}");
-    assert!(!text.contains("jev_plan"), "{text}");
-}
-
-#[tokio::test]
-async fn execute_stop_without_accept_is_intercepted() {
-    let origin = spawn_chat_origin().await;
-    let decisions = spawn_decisions(vec![
-        approved_choice(true, "covers the prompt"),
-        approved_choice(true, "plan covers it"),
-        verdict("continue", 0.0, 0.0, 0.0),
-    ])
-    .await;
-    let proxy = spawn_forward_proxy().await;
-    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
-    settings.workflow_mode = WorkflowMode::Staged;
-    settings.decisions_url = decisions;
-    settings.tui_notice = TuiNotice::Off;
-    settings.verdicts_path = verdict_path("execute-stop");
-    let app = serve(settings).await;
-    let client = direct_client();
-    let requirements = post_json(
-        &client,
-        &app,
-        "/jev/requirements",
-        &serde_json::json!({
-            "requirements": "functional: add the helper"
-        }),
-    )
-    .await;
-    assert_eq!(requirements["stage"], "plan", "{requirements}");
-    let plan = post_json(
-        &client,
-        &app,
-        "/jev/plan",
-        &serde_json::json!({
-            "plan": "edit src/lib.rs and run cargo test"
-        }),
-    )
-    .await;
-    assert_eq!(plan["stage"], "execute", "{plan}");
-    let _ = post_json(
-        &client,
-        &app,
-        "/jev/post-execute",
-        &serde_json::json!({
-            "tool": "edit", "mutated": true
-        }),
-    )
-    .await;
-    let text = post_stream(
-        &client,
-        &app,
-        &serde_json::json!({
-            "stream": true,
-            "model": "deepseek-v4.1-flash",
-            "messages": [{"role": "user", "content": "implement the helper"}]
-        }),
-    )
-    .await;
-    assert!(text.contains("jev_accept"), "{text}");
-    assert!(!text.contains("worker-ok"), "{text}");
 }
 
 fn approved_choice(yes: bool, reason: &str) -> serde_json::Value {
@@ -2884,7 +2961,7 @@ fn chat_text_body(text: &str) -> String {
     .to_string()
 }
 
-fn accept_body(verdict: &str, category: &str, detail: &str, required_fix: &str) -> String {
+fn review_body(verdict: &str, category: &str, detail: &str, required_fix: &str) -> String {
     let findings = if verdict == "PASS" {
         serde_json::json!([])
     } else {
@@ -2909,19 +2986,30 @@ fn accept_body(verdict: &str, category: &str, detail: &str, required_fix: &str) 
     .to_string()
 }
 
-async fn spawn_accept_origin(bodies: Vec<String>) -> (String, Arc<AtomicUsize>) {
+async fn spawn_review_origin(
+    bodies: Vec<String>,
+) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<Option<String>>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
     let bodies = Arc::new(bodies);
     let next = Arc::new(AtomicUsize::new(0));
     let hit_count = Arc::clone(&hits);
-    let app = Router::new().fallback(any(move |_req: Request| {
+    let seen_sessions = Arc::clone(&sessions);
+    let app = Router::new().fallback(any(move |req: Request| {
         let bodies = Arc::clone(&bodies);
         let next = Arc::clone(&next);
         let hit_count = Arc::clone(&hit_count);
+        let seen_sessions = Arc::clone(&seen_sessions);
         async move {
             hit_count.fetch_add(1, Ordering::SeqCst);
+            seen_sessions.lock().await.push(
+                req.headers()
+                    .get("x-opencode-session")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string),
+            );
             let index = next.fetch_add(1, Ordering::SeqCst);
             let body = bodies
                 .get(index)
@@ -2941,7 +3029,7 @@ async fn spawn_accept_origin(bodies: Vec<String>) -> (String, Arc<AtomicUsize>) 
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    (format!("http://{addr}"), hits)
+    (format!("http://{addr}"), hits, sessions)
 }
 
 fn verdict(action: &str, loop_n: f64, drift_n: f64, premature_n: f64) -> serde_json::Value {
@@ -3068,6 +3156,47 @@ async fn spawn_decisions(verdicts: Vec<serde_json::Value>) -> String {
         axum::serve(listener, app).await.unwrap();
     });
     format!("http://{addr}")
+}
+
+async fn spawn_decisions_recording(
+    verdicts: Vec<serde_json::Value>,
+) -> (String, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let verdicts = Arc::new(verdicts);
+    let next = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&bodies);
+    let app = Router::new().fallback(any(move |req: Request| {
+        let verdicts = Arc::clone(&verdicts);
+        let next = Arc::clone(&next);
+        let recorded = Arc::clone(&recorded);
+        async move {
+            let body = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            recorded.lock().await.push(value);
+            let index = next.fetch_add(1, Ordering::SeqCst);
+            let verdict = verdicts
+                .get(index)
+                .or_else(|| verdicts.last())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"answers": {}}));
+            (
+                StatusCode::OK,
+                [
+                    ("content-type", "application/json"),
+                    ("connection", "close"),
+                ],
+                verdict.to_string(),
+            )
+        }
+    }));
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}"), bodies)
 }
 
 async fn serve(settings: Settings) -> String {

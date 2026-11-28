@@ -1,15 +1,30 @@
-//! Staged supervisor: Idle → Requirements → Plan → Execute → Acceptance → Done.
+//! Staged supervisor: Idle → Requirements → Plan → Execute.
 //!
-//! Safety denials run in every mode, including `/jev off`. Plan and acceptance
-//! gates run only in `workflow_mode = "staged"` while bypass is off.
+//! Safety denials run in every mode, including `/jev off`. Plan gates run
+//! only in `workflow_mode = "staged"` while bypass is off.
 
 use serde_json::{json, Value};
 
 use crate::config::{Settings, WorkflowMode};
-use crate::egress::Egress;
+use crate::egress::{log_upstream_failure, Egress};
 use crate::policy::{self, ShellClass};
 use crate::route::map_upstream;
-use crate::state::{is_approval_goal, RollingState};
+
+/// The pinned prompt is held in full up to this many bytes. The old 2000-byte
+/// cap silently dropped constraints before the judge ever saw them.
+const PINNED_PROMPT_CAP: usize = 8000;
+/// Per-field Decisions API caps. They replace the single 6000-byte
+/// `submission` string that used to concatenate separate pieces.
+const REQUIREMENTS_STATE_CAP: usize = 8000;
+const PLAN_STATE_CAP: usize = 8000;
+const PLAN_PINNED_CAP: usize = 4000;
+const APPROVED_REQUIREMENTS_CAP: usize = 6000;
+/// A rejection explanation is worth more than one short sentence. The same
+/// budget covers the remaining document reviews.
+const REVIEW_MAX_TOKENS: u32 = 1024;
+/// Document reviews and unexplained approval rejections both use this id on
+/// the worker origin.
+const REVIEW_MODEL: &str = "deepseek-v4.1-flash";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -17,8 +32,6 @@ pub enum Stage {
     Requirements,
     Plan,
     Execute,
-    Acceptance,
-    Done,
 }
 
 impl Stage {
@@ -28,22 +41,12 @@ impl Stage {
             Self::Requirements => "requirements",
             Self::Plan => "plan",
             Self::Execute => "execute",
-            Self::Acceptance => "acceptance",
-            Self::Done => "done",
         }
     }
 
     fn blocks_writes(self) -> bool {
         matches!(self, Self::Idle | Self::Requirements | Self::Plan)
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct VerifyEntry {
-    pub command: String,
-    pub exit_code: i32,
-    pub output_tail: String,
-    pub ts_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -54,13 +57,7 @@ pub struct Workflow {
     pub approved_requirements: Option<String>,
     pub approved_plan: Option<String>,
     pub dirty_since_last_verification: bool,
-    pub verification_ledger: Vec<VerifyEntry>,
     pub consecutive_stop_signals: u32,
-    pub acceptance_attempts: u32,
-    pub session_mutated: bool,
-    pub accepted: bool,
-    pub acceptance_closed: bool,
-    pub acceptance_warning: Option<String>,
     pub workspace: String,
     /// Classification from the last `jev_triage`: read-only, trivial, or
     /// staged. `None` until the worker triages the task.
@@ -68,9 +65,9 @@ pub struct Workflow {
     /// Tool steps in `execute` since the last `jev_course_check` (or the
     /// last nudge). Drives the periodic course-alignment nudge.
     pub tool_steps_since_course_check: u32,
-    /// A `jev_review` PASS since the last edit. `jev_acceptance` then
-    /// skips the diff review and runs only the per-requirement check.
-    pub review_passed_since_edit: bool,
+    /// Monotonic counter bumped on `jev_reaim` and `/jev reset` so in-flight
+    /// judge calls cannot overwrite a reset or reaimed workflow state.
+    pub epoch: u64,
 }
 
 impl Default for Workflow {
@@ -82,17 +79,11 @@ impl Default for Workflow {
             approved_requirements: None,
             approved_plan: None,
             dirty_since_last_verification: false,
-            verification_ledger: Vec::new(),
             consecutive_stop_signals: 0,
-            acceptance_attempts: 0,
-            session_mutated: false,
-            accepted: false,
-            acceptance_closed: false,
-            acceptance_warning: None,
             workspace: String::new(),
             triage: None,
             tool_steps_since_course_check: 0,
-            review_passed_since_edit: false,
+            epoch: 0,
         }
     }
 }
@@ -103,12 +94,41 @@ pub struct Gate {
     pub reason: String,
 }
 
+#[cfg(test)]
 pub fn pre_execute(state: &Workflow, settings: &Settings, tool: &str, command: &str) -> Gate {
+    pre_execute_with_paths(state, settings, tool, command, &[])
+}
+
+pub fn pre_execute_with_paths(
+    state: &Workflow,
+    settings: &Settings,
+    tool: &str,
+    command: &str,
+    paths: &[String],
+) -> Gate {
     if let Some(reason) = safety_block(command, &state.workspace) {
         return Gate {
             action: "deny",
             reason,
         };
+    }
+    if policy::is_fs_or_search_tool(tool) {
+        for operand in paths {
+            if let Some(kind) = policy::secret_path_for_operand(operand) {
+                return Gate {
+                    action: "deny",
+                    reason: policy::secret_reason(kind).to_string(),
+                };
+            }
+        }
+        if paths.is_empty() && !command.trim().is_empty() {
+            if let Some(kind) = policy::secret_path_for_operand(command.trim()) {
+                return Gate {
+                    action: "deny",
+                    reason: policy::secret_reason(kind).to_string(),
+                };
+            }
+        }
     }
     if !write_blocked(state, settings, tool, command) {
         return Gate {
@@ -147,9 +167,6 @@ fn write_blocked(state: &Workflow, settings: &Settings, tool: &str, command: &st
 }
 
 pub fn note_requirements(state: &mut Workflow, text: &str, approved: bool) {
-    if state.pinned_prompt.is_empty() {
-        state.pinned_prompt = clip(text, 2000);
-    }
     if approved {
         state.approved_requirements = Some(clip(text, 8000));
         state.stage = Stage::Plan;
@@ -175,7 +192,7 @@ pub fn note_plan(state: &mut Workflow, text: &str, approved: bool) {
 /// must not roll the stage back.
 pub fn note_triage(state: &mut Workflow, task_summary: &str, classification: &str) {
     if state.pinned_prompt.is_empty() {
-        state.pinned_prompt = clip(task_summary, 2000);
+        state.pinned_prompt = clip(task_summary, PINNED_PROMPT_CAP);
     }
     match classification {
         "read_only" => {
@@ -213,12 +230,10 @@ pub fn note_course(state: &mut Workflow, aligned: bool) {
 /// and go back to requirements (or idle while bypassed) so the session stops
 /// fighting a plan written for the old goal.
 pub fn note_reaim(state: &mut Workflow, new_goal: &str) {
-    state.pinned_prompt = clip(new_goal, 2000);
+    state.epoch = state.epoch.wrapping_add(1);
+    state.pinned_prompt = clip(new_goal, PINNED_PROMPT_CAP);
     state.approved_requirements = None;
     state.approved_plan = None;
-    state.accepted = false;
-    state.acceptance_attempts = 0;
-    state.review_passed_since_edit = false;
     state.triage = Some("staged".to_string());
     state.tool_steps_since_course_check = 0;
     state.consecutive_stop_signals = 0;
@@ -232,6 +247,9 @@ pub fn note_reaim(state: &mut Workflow, new_goal: &str) {
 pub struct PostUpdate {
     pub steer: Option<String>,
     pub stage: Stage,
+    /// True when `steer` is the advisory course-check nudge rather than the
+    /// stop-signal escalation.
+    pub advisory: bool,
 }
 
 /// Record a tool result. A raw `stop` increments the course counter. Mutating
@@ -255,26 +273,25 @@ pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) 
         output_tail,
         raw_stop,
     } = note;
-    let mutating = mutated || is_mutating(tool, command);
+    let mutating = if policy::is_shell_tool(tool) && !command.trim().is_empty() {
+        is_mutating(tool, command)
+    } else {
+        mutated || is_mutating(tool, command)
+    };
+    let pure_verifier = is_pure_verifier(command);
+    if mutating {
+        // A pure verifier is classified as mutating only because it is not a
+        // read-only inspection; it must not re-dirty the tree it just checked.
+        if !pure_verifier {
+            state.dirty_since_last_verification = true;
+        }
+        state.consecutive_stop_signals = 0;
+    }
     if policy::is_check_command(command) {
         let code = exit_code.unwrap_or(if mutating { 1 } else { 0 });
-        state.verification_ledger.push(VerifyEntry {
-            command: clip(command, 300),
-            exit_code: code,
-            output_tail: clip(output_tail, 1500),
-            ts_ms: unix_ms(),
-        });
-        if code == 0 && policy::is_verifier(command) {
+        if code == 0 && pure_verifier {
             state.dirty_since_last_verification = false;
         }
-    } else if mutating {
-        state.dirty_since_last_verification = true;
-        state.session_mutated = true;
-        state.verification_ledger.clear();
-        state.consecutive_stop_signals = 0;
-        // A fresh edit invalidates a earlier `jev_review` PASS: acceptance
-        // must look at the new diff again.
-        state.review_passed_since_edit = false;
     }
     let aligned = plan_aligned(state.approved_plan.as_deref(), command, output_tail);
     if aligned {
@@ -288,10 +305,18 @@ pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) 
     if state.stage == Stage::Execute && (!tool.is_empty() || !command.trim().is_empty()) {
         state.tool_steps_since_course_check = state.tool_steps_since_course_check.saturating_add(1);
     }
-    let steer = course_steer(state, settings).or_else(|| course_check_nudge(state, settings));
+    let (steer, advisory) = match course_steer(state, settings) {
+        Some(steer) => (Some(steer), false),
+        None => {
+            let nudge = course_check_nudge(state, settings);
+            let advisory = nudge.is_some();
+            (nudge, advisory)
+        }
+    };
     PostUpdate {
         steer,
         stage: state.stage,
+        advisory,
     }
 }
 
@@ -346,118 +371,10 @@ pub struct Finding {
 }
 
 #[derive(Debug, Clone)]
-pub struct AcceptReport {
-    pub pass: bool,
-    pub allow_completion: bool,
-    pub feedback: String,
+pub struct ReviewJson {
+    pub verdict: String,
+    pub summary: String,
     pub findings: Vec<Finding>,
-    pub stage: Stage,
-    pub warning: Option<String>,
-}
-
-pub fn deterministic_accept_block(state: &Workflow) -> Option<String> {
-    if state.dirty_since_last_verification {
-        return Some(
-            "Acceptance is blocked: files changed after the last successful verification. Run cargo test, cargo clippy, cargo check, nix flake check, or scripts/check-local.sh and wait for exit 0, then call jev_accept again.".to_string(),
-        );
-    }
-    if let Some(failed) = state
-        .verification_ledger
-        .iter()
-        .find(|entry| entry.exit_code != 0)
-    {
-        return Some(format!(
-            "Acceptance is blocked: `{}` exited {}. Fix the failure and re-run it before jev_accept.",
-            failed.command, failed.exit_code
-        ));
-    }
-    None
-}
-
-pub fn finish_accept(
-    state: &mut Workflow,
-    settings: &Settings,
-    parsed: Result<AcceptJson, String>,
-) -> AcceptReport {
-    if let Some(reason) = deterministic_accept_block(state) {
-        return AcceptReport {
-            pass: false,
-            allow_completion: false,
-            feedback: reason,
-            findings: Vec::new(),
-            stage: state.stage,
-            warning: None,
-        };
-    }
-    state.stage = Stage::Acceptance;
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            state.stage = Stage::Execute;
-            return AcceptReport {
-                pass: false,
-                allow_completion: false,
-                feedback: format!("acceptance check unavailable ({err}). Retry jev_accept; this does not spend a retry."),
-                findings: Vec::new(),
-                stage: Stage::Execute,
-                warning: None,
-            };
-        }
-    };
-    if parsed.verdict == "PASS" && parsed.findings.is_empty() {
-        state.accepted = true;
-        state.stage = Stage::Done;
-        state.acceptance_warning = None;
-        return AcceptReport {
-            pass: true,
-            allow_completion: true,
-            feedback: parsed.summary,
-            findings: Vec::new(),
-            stage: Stage::Done,
-            warning: None,
-        };
-    }
-    let findings = if parsed.findings.is_empty() {
-        vec![Finding {
-            requirement: "approved requirements".into(),
-            category: "unverified".into(),
-            detail: "The reviewer rejected acceptance without a finding.".into(),
-            required_fix:
-                "Re-check the diff against each approved requirement and re-run verification."
-                    .into(),
-        }]
-    } else {
-        parsed.findings
-    };
-    if state.acceptance_attempts >= settings.acceptance_max_retries {
-        let warning = format!(
-            "[jev: ACCEPTANCE FAILED after {}/{} attempts]\n{}",
-            settings.acceptance_max_retries,
-            settings.acceptance_max_retries,
-            render_findings(&findings)
-        );
-        state.acceptance_closed = true;
-        state.acceptance_warning = Some(warning.clone());
-        state.stage = Stage::Done;
-        return AcceptReport {
-            pass: false,
-            allow_completion: true,
-            feedback: warning.clone(),
-            findings,
-            stage: Stage::Done,
-            warning: Some(warning),
-        };
-    }
-    state.acceptance_attempts = state.acceptance_attempts.saturating_add(1);
-    state.stage = Stage::Execute;
-    AcceptReport {
-        pass: false,
-        allow_completion: false,
-        feedback: render_findings(&findings),
-        findings,
-        stage: Stage::Execute,
-        warning: None,
-    }
 }
 
 pub fn control(state: &mut Workflow, command: &str) -> &'static str {
@@ -471,37 +388,16 @@ pub fn control(state: &mut Workflow, command: &str) -> &'static str {
             "on"
         }
         "reset" => {
+            let epoch = state.epoch.wrapping_add(1);
             *state = Workflow {
                 workspace: state.workspace.clone(),
+                epoch,
                 ..Workflow::default()
             };
             "reset"
         }
         _ => "status",
     }
-}
-
-pub fn completion_instruction(state: &RollingState, settings: &Settings) -> Option<String> {
-    let flow = &state.workflow;
-    if settings.workflow_mode != WorkflowMode::Staged || flow.bypass {
-        return None;
-    }
-    if flow.acceptance_closed {
-        return None;
-    }
-    if flow.stage != Stage::Execute || flow.accepted || !flow.session_mutated {
-        return None;
-    }
-    if is_approval_goal(state.goal_text()) || state.task_kind() == "audit" {
-        return None;
-    }
-    let diff_open = status_nonempty(&flow.workspace) || flow.dirty_since_last_verification;
-    if !diff_open {
-        return None;
-    }
-    Some(
-        "Do not report this task done yet. Run verification so it exits 0, then call jev_acceptance with your summary. The independent check compares the diff and the ledger with the approved requirements.".to_string(),
-    )
 }
 
 /// One Decisions API call. Any transport problem is a short `Err`; callers
@@ -518,16 +414,61 @@ async fn post_decision(
         .json(&payload);
     let response = match tokio::time::timeout(settings.judge_timeout, request.send()).await {
         Ok(Ok(response)) => response,
-        Ok(Err(err)) => return Err(clip(&err.to_string(), 160)),
-        Err(_) => return Err("timeout".into()),
+        Ok(Err(err)) => {
+            log_upstream_failure(
+                "decisions",
+                &settings.model,
+                &settings.decisions_url,
+                None,
+                &err.to_string(),
+            );
+            return Err(clip(&err.to_string(), 160));
+        }
+        Err(_) => {
+            log_upstream_failure(
+                "decisions",
+                &settings.model,
+                &settings.decisions_url,
+                None,
+                "timeout",
+            );
+            return Err("timeout".into());
+        }
     };
-    if !response.status().is_success() {
-        return Err(format!("http {}", response.status().as_u16()));
+    let status = response.status();
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(err) => {
+            log_upstream_failure(
+                "decisions",
+                &settings.model,
+                &settings.decisions_url,
+                Some(status.as_u16()),
+                &err.to_string(),
+            );
+            return Err(clip(&err.to_string(), 120));
+        }
+    };
+    if !status.is_success() {
+        log_upstream_failure(
+            "decisions",
+            &settings.model,
+            &settings.decisions_url,
+            Some(status.as_u16()),
+            &text,
+        );
+        return Err(format!("http {}", status.as_u16()));
     }
-    response
-        .json()
-        .await
-        .map_err(|err| clip(&err.to_string(), 120))
+    serde_json::from_str(&text).map_err(|err| {
+        log_upstream_failure(
+            "decisions",
+            &settings.model,
+            &settings.decisions_url,
+            Some(status.as_u16()),
+            &format!("parse error: {err}; body: {text}"),
+        );
+        clip(&err.to_string(), 120)
+    })
 }
 
 /// One parsed Decisions-API answer: the raw choice, any textual reason the
@@ -571,29 +512,17 @@ fn answer_of(body: &Value, question: &str) -> DecisionAnswer {
 pub async fn judge_approved(
     egress: &Egress,
     settings: &Settings,
+    session: &str,
     kind: &str,
     pinned: &str,
+    approved_requirements: &str,
     text: &str,
 ) -> Result<(bool, String), String> {
     let payload = json!({
         "model": settings.model,
-        "state": {
-            "kind": kind,
-            "pinned_prompt": clip(pinned, 2000),
-            "submission": clip(text, 6000),
-        },
+        "state": approval_state(kind, pinned, approved_requirements, text),
         "questions": {
-            "approved": {
-                "type": "choice",
-                "instructions": match kind {
-                    "requirements" => "Are these requirements complete against the pinned prompt, including functional items, constraints, and forbidden actions? yes means a worker can plan from them. no means something required is missing or invented.",
-                    _ => "Does this implementation plan concretely cover every approved requirement and constraint? yes means each item has a step. no means a requirement or constraint is dropped.",
-                },
-                "criteria": {
-                    "yes": "The submission is concrete and covers the pinned prompt.",
-                    "no": "A requirement, constraint, or forbidden action is missing or contradicted."
-                }
-            }
+            "approved": approval_question(kind)
         }
     });
     let body = post_decision(egress, settings, payload).await?;
@@ -608,10 +537,10 @@ pub async fn judge_approved(
     } else if !answer.reason.is_empty() {
         answer.reason
     } else {
-        // A bare `no` explains nothing. Ask the acceptance model for
-        // concrete bullets; a failed or timed-out call still returns a
-        // structured checklist the worker can act on.
-        rejection_feedback(egress, settings, kind, pinned, text).await
+        // A bare `no` explains nothing. Ask the worker model for concrete
+        // bullets; a failed or timed-out call still returns a structured
+        // checklist the worker can act on.
+        rejection_feedback(egress, settings, session, kind, pinned, text).await
     };
     // The noul / confidence travels with the verdict log detail so a
     // rejection can be debugged from the JSONL alone.
@@ -621,32 +550,66 @@ pub async fn judge_approved(
     Ok((approved, feedback))
 }
 
+/// Separate bounded state fields for the two approval questions. A single
+/// concatenated `submission` clipped at 6000 bytes used to drop the plan or
+/// the pinned prompt before Jev saw them.
+fn approval_state(kind: &str, pinned: &str, approved_requirements: &str, text: &str) -> Value {
+    if kind == "requirements" {
+        json!({
+            "kind": kind,
+            "pinned_prompt": clip(pinned, PINNED_PROMPT_CAP),
+            "requirements": clip(text, REQUIREMENTS_STATE_CAP),
+        })
+    } else {
+        json!({
+            "kind": kind,
+            "pinned_prompt": clip(pinned, PLAN_PINNED_CAP),
+            "approved_requirements": clip(approved_requirements, APPROVED_REQUIREMENTS_CAP),
+            "plan": clip(text, PLAN_STATE_CAP),
+        })
+    }
+}
+
+/// Approval instructions. Concrete researched details are the point of a
+/// requirements list or an implementation plan, so they must not be treated
+/// as "invented"; a veto is reserved for an actual omission, contradiction,
+/// or bypass of the pinned request.
+fn approval_question(kind: &str) -> Value {
+    if kind == "requirements" {
+        json!({
+            "type": "choice",
+            "instructions": "Are these requirements complete against the pinned prompt, including functional items, constraints, and forbidden actions? yes means a worker can plan from them. Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed.",
+            "criteria": {
+                "yes": "The requirements cover the pinned prompt concretely; researched specifics are expected.",
+                "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed."
+            }
+        })
+    } else {
+        json!({
+            "type": "choice",
+            "instructions": "Does this implementation plan concretely cover every approved requirement and constraint? yes means each item has a step. Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed.",
+            "criteria": {
+                "yes": "Every approved item has a concrete step; researched specifics are expected.",
+                "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed."
+            }
+        })
+    }
+}
+
 /// Concrete feedback for a rejection the Decisions API left unexplained.
-/// One bounded stateless call to `settings.acceptance_model` (the same
-/// route, key, and timeout cap the reviews use, `max_tokens: 200`) asks
-/// for 1-3 bullet points naming what is missing or contradicted against
-/// the pinned prompt; any failure falls back to a structured checklist.
+/// One bounded stateless call to the worker model asks for 1-3 bullet points
+/// naming what is missing or contradicted against the pinned prompt; any
+/// failure falls back to a structured checklist.
 async fn rejection_feedback(
     egress: &Egress,
     settings: &Settings,
+    session: &str,
     kind: &str,
     pinned: &str,
     text: &str,
 ) -> String {
-    let payload = json!({
-        "model": settings.acceptance_model,
-        "temperature": 0,
-        "max_tokens": 200,
-        "messages": [
-            {"role": "system", "content": "A staged supervisor rejected a worker's submission without recording a reason. Read the pinned prompt and the submission, then answer with 1-3 short bullet lines, each starting with '-', naming exactly what is missing or contradicted. No preamble, no JSON, and do not restate the submission."},
-            {"role": "user", "content": format!(
-                "kind: {kind}\n\npinned prompt:\n{}\n\nsubmission:\n{}",
-                clip(pinned, 2000),
-                clip(text, 4000),
-            )}
-        ]
-    });
-    if let Ok(body) = acceptance_post(egress, settings, payload).await {
+    let payload = rejection_feedback_payload(kind, pinned, text);
+    if let Ok(body) = review_post(egress, settings, session, payload).await {
         if let Some(content) = body
             .pointer("/choices/0/message/content")
             .and_then(|item| item.as_str())
@@ -661,9 +624,28 @@ async fn rejection_feedback(
             "Rejected without a recorded reason. Check the submission against the pinned prompt: functional items (is every requested behavior listed?), constraints (are limits and scope boundaries explicit?), forbidden actions (are disallowed approaches named?), verification criteria (how will each item be proven?). Resubmit jev_requirements with the gaps closed.".to_string()
         }
         _ => {
-            "Rejected without a recorded reason. Check the plan against the approved requirements: every functional item needs a concrete step, every constraint and forbidden action must be respected, verification must be planned for each item, and no step may contradict a requirement. Resubmit jev_plan with the gaps closed.".to_string()
+            "Rejected without a recorded reason. Check the plan against the approved requirements: every functional item needs a concrete step, every constraint and forbidden action must be respected, verification must be planned for each item, and no step may contradict a requirement. Resubmit jev_plan_review with the gaps closed.".to_string()
         }
     }
+}
+
+/// The bounded chat-completions payload behind `rejection_feedback`. It is
+/// separate from the Decisions call so the token budget and the redaction
+/// surface are easy to review.
+fn rejection_feedback_payload(kind: &str, pinned: &str, text: &str) -> Value {
+    json!({
+        "model": REVIEW_MODEL,
+        "temperature": 0,
+        "max_tokens": REVIEW_MAX_TOKENS,
+        "messages": [
+            {"role": "system", "content": "A staged supervisor rejected a worker's submission without recording a reason. Read the pinned prompt and the submission, then answer with 1-3 short bullet lines, each starting with '-', naming exactly what is missing or contradicted. No preamble, no JSON, and do not restate the submission."},
+            {"role": "user", "content": format!(
+                "kind: {kind}\n\npinned prompt:\n{}\n\nsubmission:\n{}",
+                clip(pinned, PINNED_PROMPT_CAP),
+                clip(text, REQUIREMENTS_STATE_CAP),
+            )}
+        ]
+    })
 }
 
 /// `jev_triage`: classify the task as read-only, trivial, or staged. An
@@ -679,7 +661,7 @@ pub async fn judge_triage(
         "model": settings.model,
         "state": {
             "kind": "triage",
-            "pinned_prompt": clip(pinned, 2000),
+            "pinned_prompt": clip(pinned, PINNED_PROMPT_CAP),
             "task_summary": clip(task_summary, 4000),
             "proposed_path": clip(proposed_path, 32),
         },
@@ -763,88 +745,22 @@ pub async fn judge_course(
     Ok((aligned, feedback))
 }
 
-#[derive(Debug, Clone)]
-pub struct AcceptJson {
-    pub verdict: String,
-    pub summary: String,
-    pub findings: Vec<Finding>,
-}
-
-pub async fn review_acceptance(
-    egress: &Egress,
-    settings: &Settings,
-    state: &Workflow,
-    summary: &str,
-    status: &str,
-    diff: &str,
-    include_diff_review: bool,
-) -> Result<AcceptJson, String> {
-    let ledger = state
-        .verification_ledger
-        .iter()
-        .map(|entry| format!("{} exit {}", entry.command, entry.exit_code))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let per_req = call_review(
-        egress,
-        settings,
-        "requirements",
-        &format!(
-            "pinned:\n{}\nrequirements:\n{}\nledger:\n{}\nsummary:\n{}",
-            state.pinned_prompt,
-            state.approved_requirements.as_deref().unwrap_or(""),
-            ledger,
-            clip(summary, 2000)
-        ),
-    )
-    .await?;
-    if !include_diff_review {
-        return Ok(per_req);
-    }
-    let diff_review = review_diff(egress, settings, state, summary, status, diff).await?;
-    Ok(merge_reviews(diff_review, per_req))
-}
-
-/// The independent stateless diff review behind `jev_review`. No worker
-/// thinking history is sent: only the pinned prompt, the approved
-/// requirements, and the git snapshot.
-pub async fn review_diff(
-    egress: &Egress,
-    settings: &Settings,
-    state: &Workflow,
-    summary: &str,
-    status: &str,
-    diff: &str,
-) -> Result<AcceptJson, String> {
-    call_review(
-        egress,
-        settings,
-        "diff",
-        &format!(
-            "pinned:\n{}\nrequirements:\n{}\nsummary:\n{}\nstatus:\n{}\ndiff:\n{}",
-            state.pinned_prompt,
-            state.approved_requirements.as_deref().unwrap_or(""),
-            clip(summary, 2000),
-            clip(status, 2000),
-            clip(diff, 20_000)
-        ),
-    )
-    .await
-}
-
 /// `jev_text_review` and `jev_anti_slop`: a bounded document excerpt checked
-/// by the acceptance model with no session context.
+/// by the worker model with no session context. This is the only stateless
+/// review left; diffs are no longer reviewed.
 pub async fn review_text(
     egress: &Egress,
     settings: &Settings,
+    session: &str,
     part: &str,
     excerpt: &str,
     audience: &str,
     requirements: &str,
-) -> Result<AcceptJson, String> {
+) -> Result<ReviewJson, String> {
     call_review(
         egress,
         settings,
+        session,
         part,
         &format!(
             "audience:\n{}\nrequirements:\n{}\nexcerpt:\n{}",
@@ -859,81 +775,92 @@ pub async fn review_text(
 async fn call_review(
     egress: &Egress,
     settings: &Settings,
+    session: &str,
     part: &str,
     user: &str,
-) -> Result<AcceptJson, String> {
+) -> Result<ReviewJson, String> {
     let system = match part {
-        "diff" => {
-            "You are a skeptical reviewer. Inspect the diff for todo!(), hardcoded fakes, weakened or deleted assertions, swallowed errors, and constraint violations. Return strict JSON {\"verdict\":\"PASS\"|\"FAIL\",\"summary\":\"one line\",\"findings\":[{\"requirement\":\"\",\"category\":\"stub_or_cheat\"|\"constraint_violation\"|\"unverified\",\"detail\":\"\",\"required_fix\":\"\"}]}. PASS only when findings is empty."
-        }
         "text" => {
             "You review a document excerpt against the stated audience and requirements. Check structure, omissions of required material, and factual consistency with the requirements. Return strict JSON {\"verdict\":\"PASS\"|\"FAIL\",\"summary\":\"one line\",\"findings\":[{\"requirement\":\"\",\"category\":\"missing_requirement\"|\"fabricated_claim\"|\"unverified\",\"detail\":\"\",\"required_fix\":\"\"}]}. PASS only when findings is empty."
         }
         "slop" => {
             "You are a hostile prose reviewer. Inspect the excerpt for unsupported claims, leaps of inference, filler prose, and hallucinated references (citations that do not exist or do not say what is claimed). Return strict JSON {\"verdict\":\"PASS\"|\"FAIL\",\"summary\":\"one line\",\"findings\":[{\"requirement\":\"\",\"category\":\"fabricated_claim\"|\"unverified\",\"detail\":\"\",\"required_fix\":\"\"}]}. PASS only when findings is empty."
         }
-        _ => {
-            "You check each approved requirement against the diff summary and the verification ledger. Return strict JSON {\"verdict\":\"PASS\"|\"FAIL\",\"summary\":\"one line\",\"findings\":[{\"requirement\":\"\",\"category\":\"missing_requirement\"|\"fabricated_claim\"|\"unverified\",\"detail\":\"\",\"required_fix\":\"\"}]}. PASS only when every requirement is met and findings is empty."
-        }
+        _ => return Err(format!("unknown review part {part}")),
     };
     let payload = json!({
-        "model": settings.acceptance_model,
+        "model": REVIEW_MODEL,
         "temperature": 0,
+        "max_tokens": REVIEW_MAX_TOKENS,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user}
         ]
     });
-    let body = acceptance_post(egress, settings, payload).await?;
-    parse_accept(&body)
+    let body = review_post(egress, settings, session, payload).await?;
+    parse_review(&body)
 }
 
-/// The chat-completions origin and key the acceptance model uses. Slash
-/// model ids go to OpenRouter with the router key; other ids stay on the
-/// worker origin with the worker key.
-fn acceptance_route(settings: &Settings) -> (&str, &str) {
-    if settings.acceptance_model.contains('/') {
-        (
-            settings.openrouter_origin.as_str(),
-            settings.router_key.as_str(),
-        )
-    } else {
-        (
-            settings.worker_origin.as_str(),
-            settings.worker_key.as_str(),
-        )
-    }
-}
-
-/// One stateless chat-completions call to the acceptance model, bounded
-/// by `acceptance_timeout`. Returns the parsed response body; any
-/// transport problem is a short `Err` for the caller to fail open on.
-async fn acceptance_post(
+/// One stateless chat-completions call to the worker origin. Document
+/// reviews and unexplained approval rejections use this path. Any non-2xx
+/// response, transport error, or parse error is logged to stderr with a
+/// redacted, clipped body and returned as a short `Err` for the caller to
+/// fail open on.
+async fn review_post(
     egress: &Egress,
     settings: &Settings,
+    session: &str,
     payload: Value,
 ) -> Result<Value, String> {
-    let (origin, key) = acceptance_route(settings);
+    let url = map_upstream(&settings.worker_origin, "/chat/completions");
     let request = egress
         .client()
-        .post(map_upstream(origin, "/chat/completions"))
-        .bearer_auth(key)
+        .post(&url)
+        .bearer_auth(&settings.worker_key)
+        .header("x-opencode-session", session)
         .json(&payload);
-    let response = match tokio::time::timeout(settings.acceptance_timeout, request.send()).await {
+    let response = match tokio::time::timeout(settings.judge_timeout, request.send()).await {
         Ok(Ok(response)) => response,
-        Ok(Err(err)) => return Err(clip(&err.to_string(), 160)),
-        Err(_) => return Err("timeout".into()),
+        Ok(Err(err)) => {
+            log_upstream_failure("review", REVIEW_MODEL, &url, None, &err.to_string());
+            return Err(clip(&err.to_string(), 160));
+        }
+        Err(_) => {
+            log_upstream_failure("review", REVIEW_MODEL, &url, None, "timeout");
+            return Err("timeout".into());
+        }
     };
-    if !response.status().is_success() {
-        return Err(format!("http {}", response.status().as_u16()));
+    let status = response.status();
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(err) => {
+            log_upstream_failure(
+                "review",
+                REVIEW_MODEL,
+                &url,
+                Some(status.as_u16()),
+                &err.to_string(),
+            );
+            return Err(clip(&err.to_string(), 120));
+        }
+    };
+    if !status.is_success() {
+        log_upstream_failure("review", REVIEW_MODEL, &url, Some(status.as_u16()), &text);
+        return Err(format!("http {}", status.as_u16()));
     }
-    response
-        .json()
-        .await
-        .map_err(|err| clip(&err.to_string(), 120))
+    serde_json::from_str(&text).map_err(|err| {
+        log_upstream_failure(
+            "review",
+            REVIEW_MODEL,
+            &url,
+            Some(status.as_u16()),
+            &format!("parse error: {err}; body: {text}"),
+        );
+        clip(&err.to_string(), 120)
+    })
 }
 
-fn parse_accept(body: &Value) -> Result<AcceptJson, String> {
+fn parse_review(body: &Value) -> Result<ReviewJson, String> {
     let content = body
         .pointer("/choices/0/message/content")
         .and_then(|item| item.as_str())
@@ -988,41 +915,11 @@ fn parse_accept(body: &Value) -> Result<AcceptJson, String> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(AcceptJson {
+    Ok(ReviewJson {
         verdict: verdict.to_string(),
         summary,
         findings,
     })
-}
-
-fn merge_reviews(diff: AcceptJson, requirements: AcceptJson) -> AcceptJson {
-    let mut findings = diff.findings;
-    findings.extend(requirements.findings);
-    let pass = diff.verdict == "PASS" && requirements.verdict == "PASS" && findings.is_empty();
-    AcceptJson {
-        verdict: if pass { "PASS" } else { "FAIL" }.to_string(),
-        summary: if requirements.summary.is_empty() {
-            diff.summary
-        } else {
-            requirements.summary
-        },
-        findings,
-    }
-}
-
-fn render_findings(findings: &[Finding]) -> String {
-    findings
-        .iter()
-        .map(|finding| {
-            format!(
-                "- [{}] {}. Required fix: {}",
-                finding.category,
-                clip(&finding.detail, 400),
-                clip(&finding.required_fix, 400)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn normalize_category(category: &str) -> String {
@@ -1054,6 +951,32 @@ pub fn safety_block(command: &str, workspace: &str) -> Option<String> {
     }
 }
 
+/// A command whose only effect is running verification. Every segment must
+/// either be a standalone verifier (`cargo test`, `nix flake check`, ...) or
+/// a read-only prefix such as `git status &&`. This is what clears the dirty
+/// flag after a post-execute note; a verifier chained with a real write
+/// (`cargo test && rm -f src/tmp.rs`) is not pure.
+fn is_pure_verifier(command: &str) -> bool {
+    if policy::has_shell_substitution(command) {
+        return false;
+    }
+    let stripped = strip_sink_redirects(command);
+    let stripped = stripped.trim();
+    if stripped.is_empty() || policy::has_unquoted_gt_or_bg(stripped) {
+        return false;
+    }
+    let segments = policy::segments(stripped);
+    let mut saw_verifier = false;
+    for segment in segments {
+        if policy::is_verifier(segment) {
+            saw_verifier = true;
+        } else if !read_only_segment(segment) {
+            return false;
+        }
+    }
+    saw_verifier
+}
+
 pub fn is_mutating(tool: &str, command: &str) -> bool {
     let name = tool.to_ascii_lowercase();
     if name.starts_with("jev_") {
@@ -1072,10 +995,14 @@ pub fn is_mutating(tool: &str, command: &str) -> bool {
 }
 
 fn read_only_shell(command: &str) -> bool {
+    if policy::has_shell_substitution(command) {
+        return false;
+    }
     let stripped = strip_sink_redirects(command);
     let stripped = stripped.trim();
-    // A redirection that survived the sink strip writes a real file.
-    if stripped.is_empty() || stripped.contains('>') {
+    // An unquoted redirection or background `&` that survived the sink strip
+    // writes a file or spawns an unchecked background segment.
+    if stripped.is_empty() || policy::has_unquoted_gt_or_bg(stripped) {
         return false;
     }
     let segments = policy::segments(stripped);
@@ -1091,15 +1018,21 @@ fn read_only_segment(segment: &str) -> bool {
     };
     let head = policy::command_base(first).to_ascii_lowercase();
     match head.as_str() {
-        "git" => tokens.get(1).is_some_and(|token| {
-            ["status", "diff", "log", "show", "blame"]
-                .iter()
-                .any(|word| token.eq_ignore_ascii_case(word))
-        }),
+        "git" => read_only_git(&tokens),
+        // `set -e` and friends only change shell options; they never touch a
+        // file or the network.
+        "set" => harmless_set(&tokens),
+        "find" => read_only_find(&tokens),
         // Inspection commands that never mutate. `env` and `printenv` stay
         // out: they dump the environment, including secret variables.
-        "ls" | "cat" | "rg" | "grep" | "head" | "tail" | "pwd" | "find" | "wc" | "which"
-        | "readlink" | "stat" | "file" => true,
+        "ls" | "cat" | "grep" | "head" | "tail" | "pwd" | "wc" | "which" | "readlink" | "stat"
+        | "file" => true,
+        // `rg --pre` runs an arbitrary command before searching; that is not
+        // a read-only inspection even though the search itself is.
+        "rg" => !tokens
+            .iter()
+            .skip(1)
+            .any(|token| token == "--pre" || token.starts_with("--pre=")),
         // `cd` reads no file and writes none; it only moves the shell for
         // the segments that follow it in the chain.
         "cd" => true,
@@ -1107,40 +1040,333 @@ fn read_only_segment(segment: &str) -> bool {
         // already rejected above and they must not print secret env
         // vars (`echo $OPENROUTER_API_KEY` stays mutating).
         "echo" | "printf" => !policy::prints_secret_env(segment),
-        "sed" => {
-            tokens.iter().any(|token| token == "-n")
-                && !tokens
-                    .iter()
-                    .any(|token| token == "-i" || token.starts_with("-i") || token == "--in-place")
-        }
-        "command" => tokens
-            .iter()
-            .skip(1)
-            .any(|token| token.eq_ignore_ascii_case("-v")),
+        "sed" => read_only_sed(&tokens),
+        "command" => read_only_command(&tokens),
+        "nix" => read_only_nix(&tokens),
         _ => false,
     }
 }
 
-/// Remove fd redirections that only silence or duplicate output, so the
-/// later `>` check sees only redirections that write a real file. Both the
-/// glued (`2>/dev/null`) and spaced (`2> /dev/null`) forms are stripped;
-/// the longest sinks come first so `&>/dev/null` is not half-stripped.
-fn strip_sink_redirects(command: &str) -> String {
-    const SINKS: &[&str] = &[
-        "&>/dev/null",
-        "2>/dev/null",
-        "1>/dev/null",
-        ">/dev/null",
-        "2>&1",
-        "1>&2",
-    ];
-    let mut out = command.to_string();
-    for sink in SINKS {
-        for variant in [*sink, sink.replacen('>', "> ", 1).as_str()] {
-            while let Some(at) = out.find(variant) {
-                out.replace_range(at..at + variant.len(), " ");
+fn read_only_find(tokens: &[String]) -> bool {
+    !tokens.iter().skip(1).any(|token| {
+        let lower = token.to_ascii_lowercase();
+        lower == "-delete"
+            || lower.starts_with("-exec")
+            || lower.starts_with("-ok")
+            || lower.starts_with("-fprint")
+            || lower == "-fls"
+    })
+}
+
+fn read_only_command(tokens: &[String]) -> bool {
+    let Some(first_arg) = tokens.get(1) else {
+        return false;
+    };
+    if first_arg != "-v" && first_arg != "-V" {
+        return false;
+    }
+    tokens.len() >= 3 && !tokens[2..].iter().any(|token| token.starts_with('-'))
+}
+
+fn read_only_sed(tokens: &[String]) -> bool {
+    let mut quiet = false;
+    let mut saw_e = false;
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut after_ddash = false;
+    let mut i = 1;
+    while i < tokens.len() {
+        let token = tokens[i].as_str();
+        if !after_ddash && token == "--" {
+            after_ddash = true;
+            i += 1;
+            continue;
+        }
+        if !after_ddash && token.starts_with("--") {
+            if token == "--in-place"
+                || token.starts_with("--in-place=")
+                || token == "--file"
+                || token.starts_with("--file=")
+            {
+                return false;
+            }
+            if token == "--quiet" || token == "--silent" {
+                quiet = true;
+            } else if token == "--expression" {
+                saw_e = true;
+                let Some(next) = tokens.get(i + 1) else {
+                    return false;
+                };
+                scripts.push(next.as_str());
+                i += 2;
+                continue;
+            } else if let Some(expr) = token.strip_prefix("--expression=") {
+                saw_e = true;
+                scripts.push(expr);
+            } else if !matches!(
+                token,
+                "--regexp-extended" | "--posix" | "--sandbox" | "--separate" | "--zero-terminated"
+            ) {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if !after_ddash && token.starts_with('-') && token.len() > 1 {
+            let rest = &token[1..];
+            for (offset, ch) in rest.char_indices() {
+                let tail = &rest[offset + ch.len_utf8()..];
+                match ch {
+                    'n' => quiet = true,
+                    'E' | 'r' | 'u' | 's' | 'z' => {}
+                    'e' => {
+                        saw_e = true;
+                        if !tail.is_empty() {
+                            scripts.push(tail);
+                        } else {
+                            let Some(next) = tokens.get(i + 1) else {
+                                return false;
+                            };
+                            scripts.push(next.as_str());
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if !saw_e && scripts.is_empty() {
+            scripts.push(token);
+        }
+        i += 1;
+    }
+    quiet && !scripts.is_empty() && scripts.iter().all(|script| safe_sed_script(script))
+}
+
+/// Only allow print-only `sed -n` address scripts (`1p`, `1,40p`, `1,$p`,
+/// `/re/p`, or `;`/newline-separated chains of those), rejecting `w`, `W`, `e`,
+/// `s/.../.../e`, etc.
+fn safe_sed_script(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0;
+    let mut saw_cmd = false;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let Some(next_i) = skip_sed_address(bytes, i) else {
+            return false;
+        };
+        i = next_i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b',') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let Some(next_i) = skip_sed_address(bytes, i) else {
+                return false;
+            };
+            i = next_i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
             }
         }
+        if bytes.get(i) != Some(&b'p') {
+            return false;
+        }
+        i += 1;
+        saw_cmd = true;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] != b';' && bytes[i] != b'\n' {
+            return false;
+        }
+    }
+    saw_cmd
+}
+
+fn skip_sed_address(bytes: &[u8], start: usize) -> Option<usize> {
+    let first = *bytes.get(start)?;
+    if first == b'$' {
+        return Some(start + 1);
+    }
+    if first.is_ascii_digit() {
+        let mut i = start + 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if first == b'/' {
+        let mut i = start + 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let ch = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if ch == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if ch == b'/' {
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// A `git` call that only inspects the repository. Leading global options
+/// (`-C <path>`, `--no-pager`, `--git-dir`, `--work-tree`) are skipped before
+/// the subcommand is checked, so `git -C repo status` is read-only while
+/// `git -C repo reset` is not. `--output` writes a file and is rejected.
+fn read_only_git(tokens: &[String]) -> bool {
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
+        match token.as_str() {
+            "-C" => index += 2,
+            "--no-pager" => index += 1,
+            "--git-dir" | "--work-tree" => {
+                if tokens.get(index + 1).is_none() {
+                    return false;
+                }
+                index += 2;
+            }
+            _ if token.starts_with("-C") && token.len() > 2 => index += 1,
+            _ if token.starts_with("--git-dir=") || token.starts_with("--work-tree=") => index += 1,
+            _ => break,
+        }
+    }
+    let Some(subcommand) = tokens.get(index) else {
+        return false;
+    };
+    let args = &tokens[index + 1..];
+    if args.iter().any(|token| token.starts_with("--output")) {
+        return false;
+    }
+    match subcommand.as_str() {
+        "status" | "diff" | "log" | "show" | "blame" | "ls-files" | "rev-parse" | "rev-list"
+        | "merge-base" => true,
+        "remote" => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|token| token == "-v" || token == "--verbose")
+        }
+        "branch" => !args.is_empty() && args.iter().all(|token| token == "--show-current"),
+        _ => false,
+    }
+}
+
+/// `set -e`, `set -u`, `set -o pipefail`, and `set -euo pipefail` are the
+/// only shell-option forms accepted. Anything else (`set --`, `set $x`)
+/// stays mutating.
+fn harmless_set(tokens: &[String]) -> bool {
+    let args = &tokens[1..];
+    match args {
+        [flag] => flag == "-e" || flag == "-u",
+        [option, value] => (option == "-o" || option == "-euo") && value == "pipefail",
+        _ => false,
+    }
+}
+
+/// `nix` subcommands that only read the store or a flake. `nix build`,
+/// `nix develop`, `nix run`, `nix flake update`, and `nix profile` still
+/// count as mutating. `--write-to` turns an eval into a file write, and
+/// `--expr` / `--option` / `--impure` can execute arbitrary Nix code or
+/// change evaluation inputs.
+fn read_only_nix(tokens: &[String]) -> bool {
+    if tokens.iter().skip(1).any(|token| {
+        token == "--write-to"
+            || token.starts_with("--write-to=")
+            || token == "--impure"
+            || token == "--expr"
+            || token.starts_with("--expr=")
+            || token == "--option"
+            || token.starts_with("--option=")
+    }) {
+        return false;
+    }
+    match tokens.get(1).map(String::as_str) {
+        Some("eval" | "search" | "path-info") => true,
+        Some("flake") => matches!(tokens.get(2).map(String::as_str), Some("metadata" | "show")),
+        _ => false,
+    }
+}
+
+/// Remove fd redirections that only silence or duplicate output, outside
+/// quotes and only on token/delimiter boundaries so `ls >/dev/null_pwned` or
+/// `grep '2>/dev/null' file` are never altered.
+fn strip_sink_redirects(command: &str) -> String {
+    const SINKS: &[(&str, bool)] = &[
+        ("&>/dev/null", false),
+        ("&> /dev/null", false),
+        ("2>/dev/null", true),
+        ("2> /dev/null", true),
+        ("1>/dev/null", true),
+        ("1> /dev/null", true),
+        (">/dev/null", false),
+        ("> /dev/null", false),
+        ("2>&1", true),
+        ("1>&2", true),
+    ];
+    let bytes = command.as_bytes();
+    let mut out = String::with_capacity(command.len());
+    let mut scanner = policy::QuoteScanner::default();
+    let mut i = 0;
+    while i < bytes.len() {
+        let (ctx, next) = scanner.step(command, i);
+        if ctx == policy::QuoteCtx::Plain {
+            let mut matched = None;
+            for &(sink, digit_prefix) in SINKS {
+                let len = sink.len();
+                if command[i..].starts_with(sink) {
+                    let prev_ok = if i == 0 {
+                        true
+                    } else {
+                        let prev = bytes[i - 1];
+                        if digit_prefix {
+                            !prev.is_ascii_alphanumeric() && prev != b'_'
+                        } else if sink.starts_with('>') {
+                            !prev.is_ascii_digit() && prev != b'&'
+                        } else {
+                            !prev.is_ascii_alphanumeric() && prev != b'_'
+                        }
+                    };
+                    let next_ok = match bytes.get(i + len) {
+                        None => true,
+                        Some(&b) => {
+                            b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b')')
+                        }
+                    };
+                    if prev_ok && next_ok {
+                        matched = Some(len);
+                        break;
+                    }
+                }
+            }
+            if let Some(len) = matched {
+                out.push(' ');
+                i += len;
+                continue;
+            }
+        }
+        out.push_str(&command[i..next]);
+        i = next;
     }
     out
 }
@@ -1154,28 +1380,7 @@ fn plan_aligned(plan: Option<&str>, command: &str, output: &str) -> bool {
         return true;
     }
     let output = output.trim();
-    output.len() >= 24 && plan.contains(&output[..output.len().min(80)])
-}
-
-fn status_nonempty(workspace: &str) -> bool {
-    let mut command = std::process::Command::new("git");
-    command
-        .args(["status", "--short"])
-        .env("GIT_OPTIONAL_LOCKS", "0");
-    if !workspace.is_empty() {
-        command.current_dir(workspace);
-    }
-    match command.output() {
-        Ok(output) if output.status.success() => !output.stdout.iter().all(u8::is_ascii_whitespace),
-        _ => false,
-    }
-}
-
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    output.len() >= 24 && plan.contains(&clip(output, 80))
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1202,7 +1407,6 @@ mod tests {
         settings.workflow_mode = WorkflowMode::Staged;
         settings.require_plan_before_write = true;
         settings.consecutive_stop_escalate = 3;
-        settings.acceptance_max_retries = 2;
         settings.course_check_interval_turns = 6;
         settings
     }
@@ -1260,9 +1464,6 @@ mod tests {
             pinned_prompt: "old goal".into(),
             approved_requirements: Some("old requirements".into()),
             approved_plan: Some("old plan".into()),
-            accepted: true,
-            acceptance_attempts: 2,
-            review_passed_since_edit: true,
             ..Workflow::default()
         };
         note_reaim(&mut state, "new user-directed goal");
@@ -1270,9 +1471,6 @@ mod tests {
         assert_eq!(state.stage, Stage::Requirements);
         assert!(state.approved_requirements.is_none());
         assert!(state.approved_plan.is_none());
-        assert!(!state.accepted);
-        assert_eq!(state.acceptance_attempts, 0);
-        assert!(!state.review_passed_since_edit);
         assert_eq!(state.triage.as_deref(), Some("staged"));
         assert_eq!(
             pre_execute(&state, &settings, "edit", "").action,
@@ -1469,6 +1667,271 @@ mod tests {
     }
 
     #[test]
+    fn pinned_prompt_storage_keeps_eight_kilobytes() {
+        let long = "g".repeat(9000);
+        let mut triaged = Workflow::default();
+        note_triage(&mut triaged, &long, "staged");
+        assert_eq!(triaged.pinned_prompt.len(), PINNED_PROMPT_CAP);
+
+        let mut requirements = Workflow::default();
+        note_requirements(&mut requirements, &long, true);
+        assert!(requirements.pinned_prompt.is_empty());
+        assert_eq!(
+            requirements
+                .approved_requirements
+                .as_deref()
+                .unwrap_or("")
+                .len(),
+            8000
+        );
+
+        let mut reaimed = Workflow::default();
+        note_reaim(&mut reaimed, &long);
+        assert_eq!(reaimed.pinned_prompt.len(), PINNED_PROMPT_CAP);
+    }
+
+    #[test]
+    fn approval_state_uses_separate_bounded_fields() {
+        let pinned = "p".repeat(9000);
+        let requirements = "r".repeat(9000);
+        let plan = "l".repeat(9000);
+
+        let req = approval_state("requirements", &pinned, "", &requirements);
+        assert_eq!(
+            req["pinned_prompt"].as_str().unwrap_or("").len(),
+            PINNED_PROMPT_CAP
+        );
+        assert_eq!(
+            req["requirements"].as_str().unwrap_or("").len(),
+            REQUIREMENTS_STATE_CAP
+        );
+        assert!(req.get("submission").is_none());
+        assert!(req.get("plan").is_none());
+
+        let plan_state = approval_state("plan", &pinned, &requirements, &plan);
+        assert_eq!(
+            plan_state["pinned_prompt"].as_str().unwrap_or("").len(),
+            PLAN_PINNED_CAP
+        );
+        assert_eq!(
+            plan_state["approved_requirements"]
+                .as_str()
+                .unwrap_or("")
+                .len(),
+            APPROVED_REQUIREMENTS_CAP
+        );
+        assert_eq!(
+            plan_state["plan"].as_str().unwrap_or("").len(),
+            PLAN_STATE_CAP
+        );
+        assert!(plan_state.get("submission").is_none());
+    }
+
+    #[test]
+    fn approval_question_expects_researched_details() {
+        for kind in ["requirements", "plan"] {
+            let question = approval_question(kind).to_string();
+            assert!(question.contains("Concrete researched details"), "{kind}");
+            assert!(question.contains("file paths"), "{kind}");
+            assert!(question.contains("verification checks"), "{kind}");
+            assert!(question.contains("explicit assumptions"), "{kind}");
+            assert!(question.contains("not inventions"), "{kind}");
+            assert!(!question.contains("missing or invented"), "{kind}");
+            assert!(
+                question.contains("omitted, contradicted, or bypassed"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejection_feedback_payload_raises_the_token_budget() {
+        let payload = rejection_feedback_payload("plan", "pinned prompt", "plan text");
+        assert_eq!(payload["model"], REVIEW_MODEL);
+        assert_eq!(payload["max_tokens"], 1024);
+        let user = payload["messages"][1]["content"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(user.contains("pinned prompt"), "{user}");
+        assert!(user.contains("plan text"), "{user}");
+    }
+
+    #[test]
+    fn read_only_shell_allows_set_git_globals_and_nix_inspection() {
+        for command in [
+            "set -e",
+            "set -u",
+            "set -o pipefail",
+            "set -euo pipefail",
+            "git -C ~/nixos/personal status --short",
+            "git --no-pager diff --stat",
+            "git --git-dir=/tmp/repo/.git --work-tree=/tmp/repo log --oneline -5",
+            "git ls-files",
+            "git rev-parse HEAD",
+            "git rev-list --count HEAD",
+            "git merge-base main HEAD",
+            "git remote -v",
+            "git branch --show-current",
+            "nix eval .#devShells.x86_64-linux.default.name",
+            "nix search nixpkgs ripgrep",
+            "nix flake metadata",
+            "nix flake show",
+            "nix path-info .#default",
+        ] {
+            assert!(!is_mutating("bash", command), "{command}");
+        }
+        for command in [
+            "set +e",
+            "git add .",
+            "git commit -m change",
+            "git reset --hard",
+            "git checkout main",
+            "git push",
+            "git -C /tmp reset --hard",
+            "git diff --output=out.patch",
+            "nix build",
+            "nix develop",
+            "nix run .#default",
+            "nix flake update",
+            "nix profile install .#default",
+            "nix eval --write-to out.txt .#default",
+            "nix eval --expr 'builtins.exec []'",
+            "nix eval --expr='builtins.exec []' .#default",
+            "nix eval --impure .#default",
+            "nix eval --option experimental-features 'nix-command flakes' .#default",
+        ] {
+            assert!(is_mutating("bash", command), "{command}");
+        }
+    }
+
+    #[test]
+    fn rg_pre_is_not_a_read_only_inspection() {
+        assert!(is_mutating("bash", "rg --pre bash README.md"));
+        assert!(is_mutating("bash", "rg --pre=bash README.md"));
+        assert!(!is_mutating("bash", "rg README.md"));
+        assert!(!is_mutating("bash", "rg --files src"));
+    }
+
+    #[test]
+    fn read_only_nix_rejects_eval_escape_hatches() {
+        assert!(read_only_nix(&policy::tokenize(
+            "nix eval .#devShells.x86_64-linux.default.name"
+        )));
+        for command in [
+            "nix eval --expr 'builtins.exec []'",
+            "nix eval --expr='builtins.exec []' .#default",
+            "nix eval --impure .#default",
+            "nix eval --option experimental-features 'nix-command flakes' .#default",
+        ] {
+            assert!(
+                !read_only_nix(&policy::tokenize(command)),
+                "expected mutating read_only_nix: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn note_post_clears_dirty_only_for_pure_verifiers() {
+        let settings = staged();
+        let mut state = Workflow {
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo test",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            !state.dirty_since_last_verification,
+            "a pure verifier must clear the dirty flag"
+        );
+
+        state.dirty_since_last_verification = true;
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "git status --short && cargo test",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            !state.dirty_since_last_verification,
+            "a read-only prefix plus a verifier is still pure"
+        );
+
+        state.dirty_since_last_verification = true;
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo test && rm -f src/tmp.rs",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            state.dirty_since_last_verification,
+            "a verifier chained with a write must stay dirty"
+        );
+
+        state.dirty_since_last_verification = true;
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo test",
+                mutated: false,
+                exit_code: Some(1),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            state.dirty_since_last_verification,
+            "a failing verifier does not clear the dirty flag"
+        );
+    }
+
+    #[test]
+    fn plan_aligned_clips_multibyte_output_on_a_char_boundary() {
+        let output = format!("{}é{}", "a".repeat(79), "b".repeat(20));
+        assert_eq!(clip(&output, 80).len(), 79);
+        let plan = format!("approved plan\n{}", clip(&output, 80));
+        assert!(plan_aligned(Some(&plan), "", &output));
+        assert!(!plan_aligned(
+            Some("a plan that does not match"),
+            "",
+            &output
+        ));
+        // The output's UTF-8 character spans byte 80; this must not panic.
+        assert!(!plan_aligned(Some("unrelated plan text"), "ls", &output));
+    }
+
+    #[test]
+    fn read_only_shell_splits_unquoted_newlines() {
+        assert!(!is_mutating("bash", "git status\ngit log -1"));
+        assert!(!is_mutating("bash", "echo 'line one\nline two'\nls"));
+        assert!(is_mutating("bash", "git status\nrm -rf build"));
+    }
+
+    #[test]
     fn three_stops_escalate_inside_cooldown() {
         let mut settings = staged();
         settings.advisory_cooldown_turns = 10;
@@ -1499,51 +1962,6 @@ mod tests {
         assert_eq!(state.consecutive_stop_signals, 0);
     }
 
-    #[test]
-    fn dirty_accept_does_not_spend_a_retry_and_the_budget_warns() {
-        let settings = staged();
-        let mut state = Workflow {
-            stage: Stage::Execute,
-            dirty_since_last_verification: true,
-            ..Workflow::default()
-        };
-        let blocked = finish_accept(&mut state, &settings, Ok(pass_json()));
-        assert!(!blocked.pass);
-        assert_eq!(state.acceptance_attempts, 0);
-        assert!(blocked.feedback.contains("verification"));
-
-        state.dirty_since_last_verification = false;
-        let fail = AcceptJson {
-            verdict: "FAIL".into(),
-            summary: "stub".into(),
-            findings: vec![Finding {
-                requirement: "edge case".into(),
-                category: "stub_or_cheat".into(),
-                detail: "helper returns 1".into(),
-                required_fix: "Implement the edge case.".into(),
-            }],
-        };
-        let first = finish_accept(&mut state, &settings, Ok(fail.clone()));
-        assert!(first.feedback.contains("Implement the edge case"));
-        assert_eq!(state.acceptance_attempts, 1);
-        assert_eq!(state.stage, Stage::Execute);
-        let _ = finish_accept(&mut state, &settings, Ok(fail.clone()));
-        let third = finish_accept(&mut state, &settings, Ok(fail));
-        assert!(third.allow_completion);
-        assert!(third
-            .feedback
-            .contains("[jev: ACCEPTANCE FAILED after 2/2 attempts]"));
-        assert_eq!(state.stage, Stage::Done);
-
-        let mut clean = Workflow {
-            stage: Stage::Execute,
-            ..Workflow::default()
-        };
-        let ok = finish_accept(&mut clean, &settings, Ok(pass_json()));
-        assert!(ok.pass);
-        assert_eq!(clean.stage, Stage::Done);
-    }
-
     fn stop_note() -> PostNote<'static> {
         PostNote {
             tool: "read",
@@ -1555,11 +1973,52 @@ mod tests {
         }
     }
 
-    fn pass_json() -> AcceptJson {
-        AcceptJson {
-            verdict: "PASS".into(),
-            summary: "met".into(),
-            findings: Vec::new(),
+    #[test]
+    fn read_only_shell_rejects_bypasses_and_allows_quoted_gt() {
+        for mutating in [
+            "ls & rm -rf src",
+            "ls &",
+            "echo $(rm -rf src)",
+            r#"echo "$(rm -rf src)""#,
+            "ls `touch pwned`",
+            "cat <(rm -f foo)",
+            "cat >(rm -f foo)",
+            "find . -delete",
+            "find . -exec rm {} +",
+            r"find . -ok rm {} \;",
+            "find . -fprint out.txt",
+            "find . -fls out.txt",
+            "command rm -rf src -v",
+            "sed -n -ni '1p' file",
+            "sed -n --in-place=.bak '1p' file",
+            "sed -n '1w out.txt' file",
+            "sed -n '1e rm -f foo' file",
+            "sed -n 's/a/b/e' file",
+            "sed -n -f evil.sed file",
+            "git remote -v add evil https://example.invalid",
+            "git branch --show-current -D main",
+            "ls >/dev/null_pwned",
+            "ls 2>/dev/null_pwned",
+            "ls 2>&10",
+        ] {
+            assert!(
+                is_mutating("bash", mutating),
+                "expected mutating: {mutating}"
+            );
+        }
+        for safe in [
+            "grep 'a > b' file",
+            r#"rg "=>" src/"#,
+            "grep '2>/dev/null' src/",
+            "sed -n '1,40p' src/lib.rs",
+            "sed -n '/pattern/p' src/lib.rs",
+            "find . -name '*.rs'",
+            "command -v dsh",
+            "git remote -v",
+            "git branch --show-current",
+            "ls 2>/dev/null",
+        ] {
+            assert!(!is_mutating("bash", safe), "expected read-only: {safe}");
         }
     }
 }

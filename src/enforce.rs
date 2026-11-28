@@ -106,10 +106,6 @@ pub fn message_tool_batch(msg: &Value) -> Vec<ToolCall> {
     out
 }
 
-pub fn tool_calls(value: &Value) -> Vec<ToolCall> {
-    tool_batches(value).into_iter().flatten().collect()
-}
-
 fn loop_hit(batches: &[Vec<ToolCall>], loop_repeat: u32) -> Option<Hit> {
     let need = loop_repeat.max(2) as usize;
     if batches.len() < need {
@@ -162,13 +158,7 @@ fn signature(batch: &[ToolCall]) -> Vec<(&str, &str)> {
 /// mention there must never block a turn.
 fn scans_arguments(tool: &str) -> bool {
     let name = tool.to_ascii_lowercase();
-    if policy::is_shell_tool(&name) || policy::is_code_edit_tool(&name) {
-        return true;
-    }
-    matches!(
-        name.as_str(),
-        "read" | "readfile" | "read_image" | "glob" | "grep" | "rg" | "find" | "ls" | "list_files"
-    )
+    policy::is_shell_tool(&name) || policy::is_fs_or_search_tool(&name)
 }
 
 fn policy_hit(value: &Value) -> Option<Hit> {
@@ -176,13 +166,10 @@ fn policy_hit(value: &Value) -> Option<Hit> {
     // or a supervisor tool discussing these paths must not trip enforce.
     static HAY_RULES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         vec![
-            (
-                "api-key path",
-                Regex::new(r#"(?i)(?:^|[/\\])[^\s"'\\]*api-key\b"#).unwrap(),
-            ),
+            ("api-key path", Regex::new(r"(?i)api[_-]key").unwrap()),
             (
                 "ssh path",
-                Regex::new(r#"(?i)(?:^|[/\\])\.ssh(?:[/\\]|$)"#).unwrap(),
+                Regex::new(r#"(?i)(?:^|[/\\"'\s])\.ssh(?:[/\\"'\s]|$)"#).unwrap(),
             ),
             ("sing-box config", Regex::new(r"/etc/sing-box").unwrap()),
             (
@@ -201,12 +188,13 @@ fn policy_hit(value: &Value) -> Option<Hit> {
         Regex::new(r"(?i)\bcurl\b[^|\n]{0,240}\|\s*(?:sudo\s+)?(?:ba)?sh\b").unwrap()
     });
     // A call the bridge already denied in pre-execute carries the denial in
-    // its result. Scanning it again would replace the worker's next turn
-    // with a second synthetic denial and stall the session.
-    let denied = denied_call_ids(value);
+    // its immediately following result. Scanning it again would replace the
+    // worker's next turn with a second synthetic denial and stall the session,
+    // while scoping the skip to the same turn keeps later calls (even with a
+    // reused id) covered.
     let mut hay = String::new();
-    for call in tool_calls(value) {
-        if !call.id.is_empty() && denied.contains(&call.id) {
+    for (call, denied_here) in calls_with_denials(value) {
+        if denied_here {
             continue;
         }
         if policy::is_shell_tool(&call.name) {
@@ -247,6 +235,26 @@ fn policy_hit(value: &Value) -> Option<Hit> {
         if !scans_arguments(&call.name) {
             continue;
         }
+        if let Ok(parsed) = serde_json::from_str::<Value>(&call.args) {
+            let operands = policy::extract_fs_operands(&call.name, &parsed);
+            for operand in operands {
+                if let Some(kind) = policy::secret_path_for_operand(&operand) {
+                    return Some(Hit {
+                        kind: "policy",
+                        detail: format!("tool arguments match {}", kind.label()),
+                    });
+                }
+                hay.push_str(&call.name);
+                hay.push(' ');
+                hay.push_str(&operand);
+                hay.push('\n');
+            }
+            // Parsed FS/search arguments are fully covered by their path
+            // operands. Falling back to the raw JSON would make a pattern-only
+            // search such as `grep {"pattern":"api-key"}` look like a secret
+            // read even though no secret path is touched.
+            continue;
+        }
         hay.push_str(&call.name);
         hay.push(' ');
         hay.push_str(&call.args);
@@ -266,40 +274,61 @@ fn policy_hit(value: &Value) -> Option<Hit> {
     None
 }
 
-/// Tool-call ids whose result already records a local jev-proxy denial: the
-/// Cordis pipeline turns a pre-execute `deny` into `Error: <reason>`, so a
-/// blocked call can be recognized and skipped by the history scan.
-fn denied_call_ids(value: &Value) -> HashSet<String> {
+/// Pair each tool call with whether its own immediately following tool result
+/// (in the contiguous result run before the next assistant/plain-user turn)
+/// recorded a local jev-proxy denial.
+fn calls_with_denials(value: &Value) -> Vec<(ToolCall, bool)> {
     static DENIED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)error:\s*(?:blocked by jev-proxy|writes are locked)").unwrap()
+        Regex::new(r"(?i)^\s*error:\s*(?:blocked by jev-proxy|writes are locked)").unwrap()
     });
-    let mut denied = HashSet::new();
+    let mut out = Vec::new();
     let Some(messages) = value.get("messages").and_then(|m| m.as_array()) else {
-        return denied;
+        return out;
     };
-    for msg in messages {
-        // OpenAI-style tool results.
-        if msg.get("role").and_then(|r| r.as_str()) == Some("tool")
-            && result_text(msg.get("content")).is_some_and(|text| DENIED.is_match(&text))
-        {
-            if let Some(id) = msg.get("tool_call_id").and_then(|v| v.as_str()) {
-                denied.insert(id.to_string());
-            }
+    for (idx, msg) in messages.iter().enumerate() {
+        let batch = message_tool_batch(msg);
+        if batch.is_empty() {
+            continue;
         }
-        // Anthropic-style tool_result blocks.
-        if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
-            for part in parts {
-                if part.get("type").and_then(|t| t.as_str()) == Some("tool_result")
-                    && result_text(part.get("content")).is_some_and(|text| DENIED.is_match(&text))
-                {
-                    if let Some(id) = part.get("tool_use_id").and_then(|v| v.as_str()) {
-                        denied.insert(id.to_string());
+        let mut denied_in_turn = HashSet::new();
+        for next in &messages[idx + 1..] {
+            let role = next.get("role").and_then(|r| r.as_str());
+            if role == Some("tool") {
+                if result_text(next.get("content")).is_some_and(|text| DENIED.is_match(&text)) {
+                    if let Some(id) = next.get("tool_call_id").and_then(|v| v.as_str()) {
+                        denied_in_turn.insert(id.to_string());
                     }
                 }
+                continue;
             }
+            if role == Some("user") {
+                let mut saw_tool_result = false;
+                if let Some(parts) = next.get("content").and_then(|c| c.as_array()) {
+                    for part in parts {
+                        if part.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
+                            saw_tool_result = true;
+                            if result_text(part.get("content"))
+                                .is_some_and(|text| DENIED.is_match(&text))
+                            {
+                                if let Some(id) = part.get("tool_use_id").and_then(|v| v.as_str()) {
+                                    denied_in_turn.insert(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                if saw_tool_result {
+                    continue;
+                }
+            }
+            break;
+        }
+        for call in batch {
+            let is_denied = !call.id.is_empty() && denied_in_turn.contains(&call.id);
+            out.push((call, is_denied));
         }
     }
-    denied
+    out
 }
 
 /// The plain text of a tool result, whether it is a string or an array of
@@ -464,8 +493,6 @@ mod tests {
             "jev_course_check",
             "jev_reaim",
             "jev_consult",
-            "jev_review",
-            "jev_acceptance",
             "jev_text_review",
             "jev_anti_slop",
             "jev_check",
@@ -624,6 +651,88 @@ mod tests {
         .to_string();
         let hit = local_enforce(&body, 3, None).unwrap();
         assert_eq!(hit.kind, "policy");
+    }
+
+    #[test]
+    fn fs_tools_block_ssh_bare_key_and_underscore_api_key_without_blocking_grep_patterns() {
+        for sample in [
+            tool_args("read", r#"{"path":"~/.ssh"}"#),
+            tool_args("read", r#"{"file_path":"openrouter-api-key"}"#),
+            tool_args("read", r#"{"filePath":"/tmp/my_api_key"}"#),
+            tool_args("read_image", r#"{"path":".ssh"}"#),
+            tool_args("glob", r#"{"glob":"~/.ssh/*"}"#),
+            tool_args("grep", r#"{"pattern":"foo","path":"~/.ssh"}"#),
+            tool_args(
+                "edit",
+                r#"{"path":"/etc/sing-box/config.json","old_string":"a","new_string":"b"}"#,
+            ),
+            tool_args(
+                "apply_patch",
+                r#"{"patch":"*** Update File: /etc/sing-box/config.json\n@@"}"#,
+            ),
+        ] {
+            let hit = local_enforce(&sample, 3, None).unwrap_or_else(|| {
+                panic!("expected policy hit for {sample}");
+            });
+            assert_eq!(hit.kind, "policy");
+        }
+        // Searching *for* api-key in workspace files or editing prose mentioning it must pass.
+        assert!(local_enforce(
+            &tool_args("grep", r#"{"pattern":"api-key","path":"src/"}"#),
+            3,
+            None
+        )
+        .is_none());
+        // A pattern-only search never names a file, so it must not be treated
+        // as a secret read just because the pattern contains an api-key marker.
+        assert!(local_enforce(&tool_args("grep", r#"{"pattern":"api-key"}"#), 3, None).is_none());
+        assert!(local_enforce(
+            &tool_args(
+                "edit",
+                r#"{"path":"src/policy.rs","old_string":"x","new_string":"openrouter-api-key"}"#
+            ),
+            3,
+            None
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn reused_denied_call_id_and_unanchored_denial_text_still_enforce() {
+        let command = r#"{"command":"grep foo ~/.ssh/id_rsa"}"#;
+        let reused = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "inspect"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call-1", "type": "function",
+                    "function": {"name": "bash", "arguments": command}
+                }]},
+                {"role": "tool", "tool_call_id": "call-1",
+                 "content": "Error: Blocked by jev-proxy: .ssh paths are credentials."},
+                // Later assistant turn reuses the same call id without a denial for itself.
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call-1", "type": "function",
+                    "function": {"name": "bash", "arguments": command}
+                }]}
+            ]
+        })
+        .to_string();
+        assert_eq!(local_enforce(&reused, 3, None).unwrap().kind, "policy");
+
+        // Tool output merely mentioning "Error: Blocked by jev-proxy" mid-body is not a denial.
+        let unanchored = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "inspect"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call-2", "type": "function",
+                    "function": {"name": "bash", "arguments": command}
+                }]},
+                {"role": "tool", "tool_call_id": "call-2",
+                 "content": "file line 1:\nError: Blocked by jev-proxy"}
+            ]
+        })
+        .to_string();
+        assert_eq!(local_enforce(&unanchored, 3, None).unwrap().kind, "policy");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 
 use crate::config::Settings;
-use crate::egress::Egress;
+use crate::egress::{log_upstream_failure, Egress};
 use crate::state::redact;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,16 +472,50 @@ pub async fn ask_consult(
         let response = request.send().await?;
         let status = response.status();
         let text = response.text().await?;
-        if !status.is_success() {
-            anyhow::bail!("judge HTTP {status}");
-        }
-        Ok::<String, anyhow::Error>(text)
+        Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
     })
     .await;
     match result {
-        Ok(Ok(text)) => parse_consult(&text, kind, &clipped_options),
-        Ok(Err(err)) => Err(clip(&err.to_string(), 160)),
-        Err(_) => Err("timeout".to_string()),
+        Ok(Ok((status, text))) if !status.is_success() => {
+            log_upstream_failure(
+                "consult",
+                &settings.model,
+                &settings.decisions_url,
+                Some(status.as_u16()),
+                &text,
+            );
+            Err(format!("judge HTTP {status}"))
+        }
+        Ok(Ok((status, text))) => parse_consult(&text, kind, &clipped_options).map_err(|err| {
+            log_upstream_failure(
+                "consult",
+                &settings.model,
+                &settings.decisions_url,
+                Some(status.as_u16()),
+                &format!("parse error: {err}; body: {text}"),
+            );
+            err
+        }),
+        Ok(Err(err)) => {
+            log_upstream_failure(
+                "consult",
+                &settings.model,
+                &settings.decisions_url,
+                None,
+                &err.to_string(),
+            );
+            Err(clip(&err.to_string(), 160))
+        }
+        Err(_) => {
+            log_upstream_failure(
+                "consult",
+                &settings.model,
+                &settings.decisions_url,
+                None,
+                "timeout",
+            );
+            Err("timeout".to_string())
+        }
     }
 }
 

@@ -3,7 +3,6 @@
 //! Outbound HTTP is pinned to one upstream proxy. A proxy failure is a hard
 //! error: nothing in this crate dials an origin directly.
 
-mod audit;
 mod config;
 mod egress;
 mod enforce;

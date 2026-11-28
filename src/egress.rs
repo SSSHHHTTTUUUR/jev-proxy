@@ -10,10 +10,48 @@ use std::time::Duration;
 use anyhow::{anyhow, Context};
 use tokio::net::TcpStream;
 
+use crate::state::redact;
+
 #[derive(Clone)]
 pub struct Egress {
     client: reqwest::Client,
     proxy: String,
+}
+
+/// One line for `proxy.log` describing a failed judge or review call.
+/// The body is redacted and clipped, and the URL is reduced to its host so a
+/// token embedded in a path cannot leak either. Status is `none` for a
+/// transport failure or timeout.
+pub(crate) fn upstream_failure_line(
+    operation: &str,
+    model: &str,
+    url: &str,
+    status: Option<u16>,
+    detail: &str,
+) -> String {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
+    let status = status
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let detail = redact(detail).replace(['\n', '\r', '\t'], " ");
+    let detail = detail.chars().take(400).collect::<String>();
+    format!("jev-proxy: {operation} failed status={status} model={model} host={host} body={detail}")
+}
+
+pub(crate) fn log_upstream_failure(
+    operation: &str,
+    model: &str,
+    url: &str,
+    status: Option<u16>,
+    detail: &str,
+) {
+    eprintln!(
+        "{}",
+        upstream_failure_line(operation, model, url, status, detail)
+    );
 }
 
 impl Egress {
@@ -85,5 +123,45 @@ impl Egress {
                 )
             })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_line_names_status_model_and_host_without_secrets() {
+        let detail = format!(
+            "HTTP 400 invalid_request: sk-abcdefgh12345678 Bearer secret-token-123 {}",
+            "x".repeat(600)
+        );
+        let line = upstream_failure_line(
+            "decisions",
+            "typesafe/jev-1.14",
+            "https://openrouter.ai/api/alpha/decisions?key=hidden",
+            Some(400),
+            &detail,
+        );
+        assert!(line.starts_with("jev-proxy: decisions failed status=400"));
+        assert!(line.contains("model=typesafe/jev-1.14"));
+        assert!(line.contains("host=openrouter.ai"));
+        assert!(!line.contains("sk-abcdefgh"));
+        assert!(!line.contains("secret-token"));
+        assert!(!line.contains("hidden"));
+        assert!(line.len() < 600, "failure line was not clipped: {line}");
+    }
+
+    #[test]
+    fn transport_failure_uses_none_and_survives_newlines() {
+        let line = upstream_failure_line(
+            "review",
+            "deepseek-v4.1-flash",
+            "https://openrouter.ai/api/v1/chat/completions",
+            None,
+            "connection reset\nwhile reading",
+        );
+        assert!(line.contains("status=none"));
+        assert!(line.contains("body=connection reset while reading"));
     }
 }

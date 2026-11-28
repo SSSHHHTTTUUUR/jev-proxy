@@ -25,10 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
-use crate::audit::{self, AuditReport};
-use crate::config::{
-    BashRead, GuardFallback, Mode, ModelPin, Settings, TuiField, TuiNotice, WorkflowMode,
-};
+use crate::config::{BashRead, GuardFallback, Mode, ModelPin, Settings, TuiField, TuiNotice};
 use crate::egress::Egress;
 use crate::enforce::local_enforce;
 use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
@@ -36,9 +33,9 @@ use crate::policy::{self, BashReadMode, ShellClass};
 use crate::route::map_upstream;
 use crate::splice::splice_note;
 use crate::sse::{self, family, Family, Notice};
-use crate::state::{is_approval_goal, redact, RollingState};
+use crate::state::{redact, RollingState};
 use crate::steer::{self, ProgressStep};
-use crate::workflow::{self, AcceptReport};
+use crate::workflow;
 use crate::MAX_BODY;
 
 #[derive(Clone)]
@@ -60,12 +57,12 @@ struct Inner {
     /// Set once this request's upstream body has been inspected for `model`.
     model_ready: AtomicBool,
     model_notify: Notify,
-    /// Reasoning prefix for an unpinned worker model in `warn` mode. Set at
-    /// most once per session per mismatched model so interleaved thinking
-    /// cannot feed the badge back into its own chain of thought.
-    pin_notice: Mutex<Option<String>>,
     /// Worker models that already emitted a visual pin warning this session.
     pin_warned: Mutex<std::collections::HashSet<String>>,
+    /// Last `x-opencode-session` seen on a worker request, and the ID used
+    /// before the first worker turn reaches the proxy.
+    worker_session: Mutex<Option<String>>,
+    fallback_session: String,
     judge_seq: AtomicU64,
     judge_notify: Notify,
 }
@@ -91,6 +88,14 @@ impl ProxyApp {
         let log = open_log(&settings.verdicts_path);
         let mut state = RollingState::default();
         state.set_read_only_streak_turns(settings.read_only_streak_turns);
+        let fallback_session = format!(
+            "jev-proxy-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        );
         Ok(Self {
             inner: Arc::new(Inner {
                 settings,
@@ -105,8 +110,9 @@ impl ProxyApp {
                 request_meta: Mutex::new(RequestMeta::default()),
                 model_ready: AtomicBool::new(false),
                 model_notify: Notify::new(),
-                pin_notice: Mutex::new(None),
                 pin_warned: Mutex::new(std::collections::HashSet::new()),
+                worker_session: Mutex::new(None),
+                fallback_session,
                 judge_seq: AtomicU64::new(0),
                 judge_notify: Notify::new(),
             }),
@@ -125,7 +131,6 @@ impl ProxyApp {
             .route("/jev/progress", post(jev_progress))
             .route("/jev/check", post(jev_check))
             .route("/jev/finish", post(jev_finish))
-            .route("/jev/audit", post(jev_audit))
             .route("/jev/pre-execute", post(jev_pre_execute))
             .route("/jev/triage", post(jev_triage))
             .route("/jev/requirements", post(jev_requirements))
@@ -134,12 +139,9 @@ impl ProxyApp {
             .route("/jev/course-check", post(jev_course_check))
             .route("/jev/reaim", post(jev_reaim))
             .route("/jev/consult", post(jev_consult))
-            .route("/jev/review", post(jev_review))
             .route("/jev/text-review", post(jev_text_review))
             .route("/jev/anti-slop", post(jev_anti_slop))
             .route("/jev/post-execute", post(jev_post_execute))
-            .route("/jev/accept", post(jev_accept))
-            .route("/jev/acceptance", post(jev_accept))
             .route("/jev/control", post(jev_control))
             .fallback(proxy)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
@@ -152,6 +154,15 @@ impl ProxyApp {
 
     pub fn seed_stop(&self) {
         *lock(&self.inner.pending_enforce) = Some("premature");
+    }
+
+    /// Session id for stateless worker-model calls. Prefer the inbound
+    /// `x-opencode-session`; before the first worker turn, use a per-process
+    /// fallback so the review endpoint always receives a non-empty id.
+    fn worker_session(&self) -> String {
+        lock(&self.inner.worker_session)
+            .clone()
+            .unwrap_or_else(|| self.inner.fallback_session.clone())
     }
 }
 
@@ -185,18 +196,31 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| "/".to_string());
     let headers = req.headers().clone();
+    if let Some(session) = headers
+        .get("x-opencode-session")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|session| !session.is_empty())
+    {
+        *lock(&app.inner.worker_session) = Some(session.to_string());
+    }
     let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
         Ok(body) => body,
         Err(_) => return plain(StatusCode::PAYLOAD_TOO_LARGE, "request body exceeds 48MB"),
     };
-    capture_request_meta(&app, &body);
     let checkpoint = is_checkpoint(&path, &body);
-    let body_text = String::from_utf8_lossy(&body);
     if checkpoint {
-        if let Some(response) = reject_unpinned_model(&app, &body) {
-            return response;
-        }
+        capture_request_meta(&app, &body);
     }
+    let body_text = String::from_utf8_lossy(&body);
+    let pin_notice = if checkpoint {
+        match reject_unpinned_model(&app, &body) {
+            Ok(notice) => notice,
+            Err(response) => return *response,
+        }
+    } else {
+        None
+    };
     if checkpoint {
         let mut state = lock(&app.inner.state);
         state.observe(&body_text);
@@ -293,10 +317,9 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
     // replaced or reported before the client treats it as done.
     // `per_turn_judge = false` (the default) skips the background judge
     // entirely: ordinary turns stream straight through with zero added
-    // latency and no drift/loop/premature noise, while the local
-    // deterministic checks and the workflow/audit gates above stay armed.
-    let gate = checkpoint
-        && (completion_gate_armed(&app) || audit_gate_armed(&app) || workflow_gate_armed(&app));
+    // latency and no drift/loop/premature noise. Only the deterministic
+    // enforce completion gate still buffers a dirty final stop.
+    let gate = checkpoint && completion_gate_armed(&app);
     let judge_before = app.inner.judge_seq.load(Ordering::SeqCst);
     let notice_rx = if checkpoint && app.inner.settings.per_turn_judge {
         let wants_badge = sse::wants_stream(&body)
@@ -315,6 +338,7 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
             forward,
             notice_rx,
             judge_before,
+            pin_notice,
         )
         .await
         {
@@ -336,12 +360,16 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
         forward,
         notice_rx,
         app.inner.settings.tui_field,
+        checkpoint,
+        pin_notice,
     )
     .await
     {
         Ok(response) => response,
         Err(err) => {
-            mark_model_ready(&app.inner);
+            if checkpoint {
+                mark_model_ready(&app.inner);
+            }
             plain(
                 StatusCode::BAD_GATEWAY,
                 &format!("refusing direct egress: {}", redact(&err.to_string())),
@@ -350,6 +378,7 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_request(
     app: &ProxyApp,
     method: Method,
@@ -358,6 +387,8 @@ async fn forward_request(
     body: Bytes,
     notice_rx: Option<oneshot::Receiver<Option<Notice>>>,
     tui_field: TuiField,
+    checkpoint: bool,
+    pin_notice: Option<String>,
 ) -> anyhow::Result<axum::response::Response> {
     let (origin, key) = route_for(&app.inner.settings, &body);
     let url = map_upstream(origin, path);
@@ -378,13 +409,17 @@ async fn forward_request(
     let mut upstream_stream = upstream.bytes_stream();
     let first_chunk = match upstream_stream.next().await {
         Some(Ok(chunk)) => {
-            note_upstream_model(&app.inner, &chunk);
+            if checkpoint {
+                note_upstream_model(&app.inner, &chunk);
+            }
             Some(chunk)
         }
         Some(Err(err)) => return Err(err.into()),
         None => None,
     };
-    mark_model_ready(&app.inner);
+    if checkpoint {
+        mark_model_ready(&app.inner);
+    }
     let rest = upstream_stream.map(|chunk| {
         chunk.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })
     });
@@ -392,14 +427,11 @@ async fn forward_request(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("event-stream"));
-    let pin = event_stream
-        .then(|| stream_pin_notice(app))
-        .flatten()
-        .map(|notice| {
-            Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(Bytes::from(
-                sse::reasoning_event(&notice),
-            ))
-        });
+    let pin = event_stream.then_some(pin_notice).flatten().map(|notice| {
+        Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(Bytes::from(sse::reasoning_event(
+            &notice,
+        )))
+    });
     let head = first_chunk.map(Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>);
     let stream = futures_util::stream::iter(pin)
         .chain(futures_util::stream::iter(head))
@@ -643,13 +675,10 @@ fn capture_request_meta(app: &ProxyApp, body: &[u8]) {
         .unwrap_or("")
         .to_string();
     let effort = reasoning_effort_of(&value);
-    {
-        let mut meta = lock(&app.inner.request_meta);
-        meta.requested_model = requested;
-        meta.reasoning_effort = effort;
-        meta.upstream_model.clear();
-    }
-    *lock(&app.inner.pin_notice) = None;
+    let mut meta = lock(&app.inner.request_meta);
+    meta.requested_model = requested;
+    meta.reasoning_effort = effort;
+    meta.upstream_model.clear();
 }
 
 fn reasoning_effort_of(value: &Value) -> String {
@@ -678,10 +707,29 @@ fn reasoning_effort_of(value: &Value) -> String {
         .to_string()
 }
 
-fn reject_unpinned_model(app: &ProxyApp, body: &[u8]) -> Option<axum::response::Response> {
+fn worker_model_pinned(expected: &str, model: &str) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    // `deepseek-v4.1-flash:latest` still contains the catalog id.
+    if floating_alias(model) {
+        return false;
+    }
+    model.contains(expected)
+}
+
+fn floating_alias(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower == "latest" || lower.ends_with(":latest") || lower.ends_with("/latest")
+}
+
+fn reject_unpinned_model(
+    app: &ProxyApp,
+    body: &[u8],
+) -> Result<Option<String>, Box<axum::response::Response>> {
     let expected = app.inner.settings.expected_worker_model.trim();
     if expected.is_empty() || app.inner.settings.enforce_pinned_model == ModelPin::Off {
-        return None;
+        return Ok(None);
     }
     let model = serde_json::from_slice::<Value>(body)
         .ok()
@@ -692,8 +740,8 @@ fn reject_unpinned_model(app: &ProxyApp, body: &[u8]) -> Option<axum::response::
                 .map(str::to_string)
         })
         .unwrap_or_default();
-    if model.is_empty() || audit::worker_model_pinned(expected, &model) {
-        return None;
+    if model.is_empty() || worker_model_pinned(expected, &model) {
+        return Ok(None);
     }
     let message = format!(
         "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-jev route is opencode-go deepseek-v4.1-flash"
@@ -719,7 +767,7 @@ fn reject_unpinned_model(app: &ProxyApp, body: &[u8]) -> Option<axum::response::
         0.0,
     );
     if app.inner.settings.enforce_pinned_model == ModelPin::Block {
-        return Some(plain(StatusCode::CONFLICT, &message));
+        return Err(Box::new(plain(StatusCode::CONFLICT, &message)));
     }
     // The verdict log above records every mismatched turn, but the visual
     // badge lands in `reasoning_content`, which interleaved-thinking models
@@ -728,9 +776,9 @@ fn reject_unpinned_model(app: &ProxyApp, body: &[u8]) -> Option<axum::response::
     if app.inner.settings.tui_notice != TuiNotice::Off
         && lock(&app.inner.pin_warned).insert(model.clone())
     {
-        *lock(&app.inner.pin_notice) = Some(format!("[jev: {message}]"));
+        return Ok(Some(format!("[jev: {message}]")));
     }
-    None
+    Ok(None)
 }
 
 fn route_for<'a>(settings: &'a Settings, body: &[u8]) -> (&'a str, &'a str) {
@@ -813,53 +861,6 @@ async fn wait_model_seen(inner: &Inner) {
     .await;
 }
 
-fn stream_pin_notice(app: &ProxyApp) -> Option<String> {
-    if app.inner.settings.tui_notice == TuiNotice::Off {
-        return None;
-    }
-    lock(&app.inner.pin_notice).clone()
-}
-
-fn assistant_draft(body: &str) -> String {
-    let mut parts = Vec::new();
-    let mut saw = false;
-    for event in body.split("\n\n") {
-        let Some(data) = event.lines().rev().find_map(|line| {
-            let line = line.trim().trim_end_matches('\r');
-            line.strip_prefix("data:").map(str::trim)
-        }) else {
-            continue;
-        };
-        if data == "[DONE]" {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(data) {
-            saw = true;
-            push_draft(&value, &mut parts);
-        }
-    }
-    if !saw {
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
-            push_draft(&value, &mut parts);
-        }
-    }
-    parts.join("")
-}
-
-fn push_draft(value: &Value, parts: &mut Vec<String>) {
-    for pointer in [
-        "/choices/0/delta/content",
-        "/choices/0/message/content",
-        "/delta/text",
-    ] {
-        if let Some(text) = value.pointer(pointer).and_then(|item| item.as_str()) {
-            if !text.is_empty() {
-                parts.push(text.to_string());
-            }
-        }
-    }
-}
-
 fn inject_reasoning(bytes: Bytes, notices: &[String], stream: bool) -> Bytes {
     if notices.is_empty() {
         return bytes;
@@ -883,56 +884,13 @@ fn inject_reasoning(bytes: Bytes, notices: &[String], stream: bool) -> Bytes {
     bytes
 }
 
-struct AuditFields<'a> {
-    verdict: &'a str,
-    findings_count: u32,
-    attempt: u32,
-    audit_model: &'a str,
-    latency_ms: u64,
-}
-
 impl Inner {
     fn log_verdict(&self, record: VerdictLog<'_>) {
-        self.write_log(record, None);
-    }
-
-    fn log_audit(&self, report: &AuditReport) {
-        let findings = redact(&report.findings);
-        let signals: &[String] = &[];
-        let tools: &[String] = &[];
-        self.write_log(
-            VerdictLog {
-                checkpoint: "audit",
-                raw_action: report.verdict,
-                dominant_signal: "audit",
-                action: report.verdict,
-                max_noul: 0.0,
-                loop_noul: 0.0,
-                drift_noul: 0.0,
-                premature_noul: 0.0,
-                source: "audit",
-                signals,
-                tools,
-                detail: &findings,
-                hook: "audit",
-                reason: &findings,
-                target: "",
-                tool: "",
-            },
-            Some(AuditFields {
-                verdict: report.verdict,
-                findings_count: report.findings_count,
-                attempt: report.attempt,
-                audit_model: &self.settings.audit_model,
-                latency_ms: report.latency_ms,
-            }),
-        );
-    }
-
-    fn write_log(&self, record: VerdictLog<'_>, audit: Option<AuditFields<'_>>) {
         let detail = redact(record.detail);
         let reason = redact(record.reason);
         let target = redact(record.target);
+        let signals: Vec<String> = record.signals.iter().map(|signal| redact(signal)).collect();
+        let tools: Vec<String> = record.tools.iter().map(|tool| redact(tool)).collect();
         let (requested_model, upstream_model, reasoning_effort) = {
             let meta = lock(&self.request_meta);
             (
@@ -962,8 +920,8 @@ impl Inner {
                 premature: record.premature_noul,
             },
             source: record.source,
-            signals: record.signals,
-            tools: record.tools,
+            signals: &signals,
+            tools: &tools,
             detail: &detail,
             reason: &reason,
             target: &target,
@@ -971,11 +929,6 @@ impl Inner {
             requested_model,
             upstream_model,
             reasoning_effort,
-            verdict: audit.as_ref().map(|item| item.verdict),
-            findings_count: audit.as_ref().map(|item| item.findings_count),
-            attempt: audit.as_ref().map(|item| item.attempt),
-            audit_model: audit.as_ref().map(|item| item.audit_model),
-            latency_ms: audit.as_ref().map(|item| item.latency_ms),
         };
         let Ok(text) = serde_json::to_string(&line) else {
             return;
@@ -1039,43 +992,12 @@ struct LogLine<'a> {
     requested_model: String,
     upstream_model: String,
     reasoning_effort: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    verdict: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    findings_count: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    attempt: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    audit_model: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    latency_ms: Option<u64>,
-}
-
-fn audit_gate_armed(app: &ProxyApp) -> bool {
-    if !app.inner.settings.audit_enabled || app.inner.settings.mode == Mode::Shadow {
-        return false;
-    }
-    let state = lock(&app.inner.state);
-    state.ever_mutated && state.task_kind() != "read-only" && !is_approval_goal(state.goal_text())
-}
-
-fn workflow_gate_armed(app: &ProxyApp) -> bool {
-    if app.inner.settings.workflow_mode != WorkflowMode::Staged {
-        return false;
-    }
-    let state = lock(&app.inner.state);
-    let flow = &state.workflow;
-    !flow.bypass
-        && flow.stage == workflow::Stage::Execute
-        && flow.session_mutated
-        && !flow.accepted
-        && !flow.acceptance_closed
-        && state.task_kind() != "read-only"
-        && !is_approval_goal(state.goal_text())
 }
 
 fn completion_gate_armed(app: &ProxyApp) -> bool {
-    if app.inner.settings.mode == Mode::Shadow {
+    if app.inner.settings.mode == Mode::Shadow
+        || (app.inner.settings.mode == Mode::Advisory && !app.inner.settings.per_turn_judge)
+    {
         return false;
     }
     let state = lock(&app.inner.state);
@@ -1096,6 +1018,7 @@ async fn wait_for_judge(inner: &Inner, before: u64) {
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_gated(
     app: &ProxyApp,
     method: Method,
@@ -1104,6 +1027,7 @@ async fn forward_gated(
     body: Bytes,
     notice_rx: Option<oneshot::Receiver<Option<Notice>>>,
     judge_before: u64,
+    pin_notice: Option<String>,
 ) -> anyhow::Result<axum::response::Response> {
     let stream = sse::wants_stream(&body);
     let (origin, key) = route_for(&app.inner.settings, &body);
@@ -1128,60 +1052,9 @@ async fn forward_gated(
     }
     let text = String::from_utf8_lossy(&bytes);
     let (final_stop, has_tools) = classify_response(&text);
-    let draft = assistant_draft(&text);
-    if final_stop
-        && !has_tools
-        && app.inner.settings.workflow_mode == crate::config::WorkflowMode::Staged
-    {
-        let instruction = {
-            let state = lock(&app.inner.state);
-            workflow::completion_instruction(&state, &app.inner.settings)
-        };
-        if let Some(instruction) = instruction {
-            log_hook(
-                app,
-                "workflow",
-                "acceptance",
-                "stop",
-                "premature",
-                "enforce",
-                "local",
-                &instruction,
-                "",
-                "",
-                0.0,
-                0.0,
-                1.0,
-            );
-            return Ok(sse::synthetic(
-                family(path),
-                &instruction,
-                Some("[jev: call jev_acceptance]"),
-                stream,
-            ));
-        }
-        if let Some(text) = lock(&app.inner.state).workflow.acceptance_warning.take() {
-            let rendered = format!("{text}\n\n{draft}");
-            return Ok(sse::synthetic(
-                family(path),
-                &rendered,
-                Some(text.as_str()),
-                stream,
-            ));
-        }
-    }
-    if final_stop && !has_tools {
-        let claim = {
-            let state = lock(&app.inner.state);
-            audit::claim_precheck(&app.inner.settings, &state, &draft)
-        };
-        if let Some(report) = claim {
-            return Ok(deliver_audit(app, path, &report, stream));
-        }
-    }
-    // With `per_turn_judge = false` no background verdict exists, so there is
-    // nothing to wait for: the local gates above (workflow acceptance
-    // instruction, acceptance warning, claim pre-check) already ran.
+    // With `per_turn_judge = false` no background verdict exists. The
+    // deterministic completion gate below still replaces a dirty final stop
+    // in `enforce`; otherwise the response streams through untouched.
     let verdict = if app.inner.settings.per_turn_judge {
         wait_for_judge(&app.inner, judge_before).await;
         let answered = app.inner.judge_seq.load(Ordering::SeqCst) > judge_before;
@@ -1265,21 +1138,7 @@ async fn forward_gated(
         }
     }
     let mut bytes = bytes;
-    if final_stop && !has_tools && instruction.is_none() {
-        let state = lock(&app.inner.state).clone();
-        if let Some(report) =
-            audit::review(&app.inner.egress, &app.inner.settings, &state, &draft).await
-        {
-            if report.replace {
-                return Ok(deliver_audit(app, path, &report, stream));
-            }
-            commit_audit(app, &report);
-            if !report.notice.is_empty() {
-                bytes = inject_reasoning(bytes, std::slice::from_ref(&report.notice), stream);
-            }
-        }
-    }
-    if let Some(pin) = stream_pin_notice(app) {
+    if let Some(pin) = pin_notice {
         bytes = inject_reasoning(bytes, std::slice::from_ref(&pin), stream);
     }
     if let Some(receiver) = notice_rx {
@@ -1301,30 +1160,6 @@ fn passthrough(
     bytes: Bytes,
 ) -> anyhow::Result<axum::response::Response> {
     passthrough_body(status, headers, Body::from(bytes))
-}
-
-fn deliver_audit(
-    app: &ProxyApp,
-    path: &str,
-    report: &AuditReport,
-    stream: bool,
-) -> axum::response::Response {
-    commit_audit(app, report);
-    let mut pending = lock(&app.inner.pending_enforce);
-    if *pending == Some("premature") {
-        *pending = None;
-    }
-    drop(pending);
-    let reasoning = stream_pin_notice(app);
-    sse::synthetic(family(path), &report.content, reasoning.as_deref(), stream)
-}
-
-fn commit_audit(app: &ProxyApp, report: &AuditReport) {
-    {
-        let mut state = lock(&app.inner.state);
-        audit::commit(&mut state, report);
-    }
-    app.inner.log_audit(report);
 }
 
 fn passthrough_body(
@@ -1434,10 +1269,6 @@ struct ProgressBody {
     mutated: bool,
     #[serde(default)]
     workspace: String,
-    #[serde(default)]
-    exit_code: Option<i32>,
-    #[serde(default)]
-    output_tail: String,
 }
 
 #[derive(Deserialize)]
@@ -1751,8 +1582,6 @@ async fn jev_progress(
         exit_ok: req.exit_ok,
         mutated: req.mutated,
         workspace: req.workspace,
-        exit_code: req.exit_code,
-        output_tail: req.output_tail,
     };
     let steer = {
         let mut state = lock(&app.inner.state);
@@ -1840,13 +1669,7 @@ async fn jev_finish(State(app): State<ProxyApp>, Json(req): Json<FinishBody>) ->
     if let Some(instruction) = instruction {
         return finish_response(&app, verdict.as_ref(), &instruction);
     }
-    let audit_instruction = lock(&app.inner.state).audit_intercept.clone();
-    let Some(instruction) = audit_instruction else {
-        return Json(json!({"intercept": false, "instruction": ""}));
-    };
-    // The SSE gate already counted the attempt. Finish only repeats the memo
-    // so the plugin can steer; it does not call the auditor again.
-    Json(json!({"intercept": true, "instruction": instruction}))
+    Json(json!({"intercept": false, "instruction": ""}))
 }
 
 fn finish_response(app: &ProxyApp, verdict: Option<&Verdict>, instruction: &str) -> Json<Value> {
@@ -1877,38 +1700,17 @@ fn finish_response(app: &ProxyApp, verdict: Option<&Verdict>, instruction: &str)
 }
 
 #[derive(Deserialize)]
-struct AuditBody {
-    #[serde(default)]
-    draft: String,
-}
-
-async fn jev_audit(State(app): State<ProxyApp>, Json(req): Json<AuditBody>) -> impl IntoResponse {
-    let state = lock(&app.inner.state).clone();
-    let Some(report) =
-        audit::review(&app.inner.egress, &app.inner.settings, &state, &req.draft).await
-    else {
-        return Json(
-            json!({"verdict": "SKIP", "intercept": false, "instruction": "", "notice": ""}),
-        );
-    };
-    let payload = json!({
-        "verdict": report.verdict,
-        "intercept": report.intercept,
-        "instruction": report.instruction,
-        "notice": report.notice,
-        "findings_count": report.findings_count,
-        "attempt": report.attempt,
-    });
-    commit_audit(&app, &report);
-    Json(payload)
-}
-
-#[derive(Deserialize)]
 struct PreBody {
     #[serde(default)]
     tool: String,
     #[serde(default)]
     command: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    args: Value,
     #[serde(default)]
     workspace: String,
 }
@@ -1917,16 +1719,24 @@ async fn jev_pre_execute(
     State(app): State<ProxyApp>,
     Json(req): Json<PreBody>,
 ) -> impl IntoResponse {
+    let mut paths = req.paths;
+    if !req.path.trim().is_empty() {
+        paths.push(req.path.trim().to_string());
+    }
+    if !req.args.is_null() {
+        paths.extend(policy::extract_fs_operands(&req.tool, &req.args));
+    }
     let gate = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        workflow::pre_execute(
+        workflow::pre_execute_with_paths(
             &state.workflow,
             &app.inner.settings,
             &req.tool,
             &req.command,
+            &paths,
         )
     };
     log_hook(
@@ -1983,15 +1793,17 @@ async fn jev_triage(
         )
             .into_response();
     }
-    let pinned = {
+    let (pinned, epoch) = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        if state.workflow.pinned_prompt.is_empty() {
-            state.workflow.pinned_prompt = clip_bytes(req.task_summary.trim(), 2000);
-        }
-        state.workflow.pinned_prompt.clone()
+        let pinned = if state.workflow.pinned_prompt.is_empty() {
+            clip_bytes(req.task_summary.trim(), 8000)
+        } else {
+            state.workflow.pinned_prompt.clone()
+        };
+        (pinned, state.workflow.epoch)
     };
     let judged = workflow::judge_triage(
         &app.inner.egress,
@@ -2010,10 +1822,18 @@ async fn jev_triage(
             format!("triage check unavailable ({err}); defaulting to staged so writes stay locked"),
         ),
     };
-    let stage = {
+    let (classification, feedback, stage) = {
         let mut state = lock(&app.inner.state);
-        workflow::note_triage(&mut state.workflow, &req.task_summary, &classification);
-        state.workflow.stage.as_str()
+        if state.workflow.epoch != epoch {
+            (
+                "staged".to_string(),
+                "triage result superseded by goal reset or reaim".to_string(),
+                state.workflow.stage.as_str(),
+            )
+        } else {
+            workflow::note_triage(&mut state.workflow, &req.task_summary, &classification);
+            (classification, feedback, state.workflow.stage.as_str())
+        }
     };
     log_hook(
         &app,
@@ -2066,12 +1886,12 @@ async fn jev_course_check(
         )
             .into_response();
     }
-    let snapshot = {
+    let (snapshot, epoch) = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        state.workflow.clone()
+        (state.workflow.clone(), state.workflow.epoch)
     };
     let judged = workflow::judge_course(
         &app.inner.egress,
@@ -2083,26 +1903,33 @@ async fn jev_course_check(
     .await;
     let (aligned, feedback, steer, stage) = match judged {
         Ok((aligned, feedback)) => {
-            let stage = {
-                let mut state = lock(&app.inner.state);
-                workflow::note_course(&mut state.workflow, aligned);
-                state.workflow.stage.as_str()
-            };
-            let steer = if aligned {
-                None
+            let mut state = lock(&app.inner.state);
+            if state.workflow.epoch != epoch {
+                (
+                    true,
+                    "course check superseded by goal reset or reaim".to_string(),
+                    None,
+                    state.workflow.stage.as_str(),
+                )
             } else {
-                Some(format!(
-                    "Off course per jev_course_check: {feedback}. Re-read the approved plan and take the next planned step, or call jev_reaim if the goal itself has changed."
-                ))
-            };
-            (aligned, feedback, steer, stage)
+                workflow::note_course(&mut state.workflow, aligned);
+                let stage = state.workflow.stage.as_str();
+                let steer = if aligned {
+                    None
+                } else {
+                    Some(format!(
+                        "Off course per jev_course_check: {feedback}. Re-read the approved plan and take the next planned step, or call jev_reaim if the goal itself has changed."
+                    ))
+                };
+                (aligned, feedback, steer, stage)
+            }
         }
         // A judge outage must not punish the worker with a stop signal.
         Err(err) => (
             true,
             format!("course check unavailable ({err}); assuming aligned"),
             None,
-            snapshot.stage.as_str(),
+            lock(&app.inner.state).workflow.stage.as_str(),
         ),
     };
     log_hook(
@@ -2144,8 +1971,8 @@ async fn jev_reaim(
     if req.new_goal.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "new_goal must not be empty").into_response();
     }
-    if req.new_goal.len() > 2000 {
-        return (StatusCode::BAD_REQUEST, "new_goal exceeds 2000 bytes").into_response();
+    if req.new_goal.len() > 8000 {
+        return (StatusCode::BAD_REQUEST, "new_goal exceeds 8000 bytes").into_response();
     }
     let (stage, pinned) = {
         let mut state = lock(&app.inner.state);
@@ -2279,96 +2106,6 @@ async fn jev_consult(
 }
 
 #[derive(Deserialize)]
-struct ReviewBody {
-    #[serde(default)]
-    workspace: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    diff: String,
-    #[serde(default)]
-    note: String,
-}
-
-async fn jev_review(
-    State(app): State<ProxyApp>,
-    Json(req): Json<ReviewBody>,
-) -> axum::response::Response {
-    let workspace = {
-        let mut state = lock(&app.inner.state);
-        if !req.workspace.is_empty() {
-            state.workflow.workspace = req.workspace.clone();
-        }
-        state.workflow.workspace.clone()
-    };
-    // Prefer the proxy's own git snapshot whenever the workspace is known:
-    // a worker-supplied status or diff cannot replace it.
-    let (status, diff) = if workspace.trim().is_empty() {
-        (req.status.clone(), req.diff.clone())
-    } else {
-        tokio::task::spawn_blocking(move || crate::audit::accept_ground_truth(&workspace))
-            .await
-            .unwrap_or_else(|_| {
-                (
-                    "(unavailable: git snapshot task failed)".to_string(),
-                    "(unavailable)".to_string(),
-                )
-            })
-    };
-    let snapshot = {
-        let state = lock(&app.inner.state);
-        state.workflow.clone()
-    };
-    let reviewed = workflow::review_diff(
-        &app.inner.egress,
-        &app.inner.settings,
-        &snapshot,
-        &req.note,
-        &status,
-        &diff,
-    )
-    .await;
-    let (verdict, summary, findings) = match reviewed {
-        Ok(parsed) => {
-            let pass = parsed.verdict == "PASS" && parsed.findings.is_empty();
-            {
-                let mut state = lock(&app.inner.state);
-                state.workflow.review_passed_since_edit = pass;
-            }
-            (parsed.verdict, parsed.summary, parsed.findings)
-        }
-        // Fail open: the acceptance route still runs its own diff review
-        // unless a real PASS was recorded above.
-        Err(err) => (
-            "PASS".to_string(),
-            format!("review unavailable ({err}); failing open"),
-            Vec::new(),
-        ),
-    };
-    log_hook(
-        &app,
-        "workflow",
-        "review",
-        &verdict,
-        "review",
-        &verdict,
-        "judge",
-        &summary,
-        "",
-        "jev_review",
-        0.0,
-        0.0,
-        0.0,
-    );
-    Json(json!({
-        "verdict": verdict,
-        "summary": clip_bytes(&summary, 2000),
-        "findings": findings_json(&findings),
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize)]
 struct DocReviewBody {
     #[serde(default)]
     excerpt: String,
@@ -2400,6 +2137,7 @@ async fn doc_review(
     let reviewed = workflow::review_text(
         &app.inner.egress,
         &app.inner.settings,
+        &app.worker_session(),
         part,
         req.excerpt.trim(),
         req.audience.trim(),
@@ -2481,25 +2219,29 @@ struct RequirementsBody {
 async fn jev_requirements(
     State(app): State<ProxyApp>,
     Json(req): Json<RequirementsBody>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let text = if req.requirements.is_empty() {
         req.text
     } else {
         req.requirements
     };
-    let pinned = {
+    if text.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "requirements must not be empty").into_response();
+    }
+    if text.len() > 16384 {
+        return (StatusCode::BAD_REQUEST, "requirements exceed 16384 bytes").into_response();
+    }
+    let (pinned, epoch) = {
         let state = lock(&app.inner.state);
-        if state.workflow.pinned_prompt.is_empty() {
-            text.clone()
-        } else {
-            state.workflow.pinned_prompt.clone()
-        }
+        (state.workflow.pinned_prompt.clone(), state.workflow.epoch)
     };
     let judged = workflow::judge_approved(
         &app.inner.egress,
         &app.inner.settings,
+        &app.worker_session(),
         "requirements",
         &pinned,
+        "",
         &text,
     )
     .await;
@@ -2507,13 +2249,18 @@ async fn jev_requirements(
         Ok(pair) => pair,
         Err(err) => (false, format!("requirements check unavailable ({err})")),
     };
-    let stage = {
+    let (approved, feedback, stage) = {
         let mut state = lock(&app.inner.state);
-        if state.workflow.pinned_prompt.is_empty() {
-            state.workflow.pinned_prompt = pinned;
+        if state.workflow.epoch != epoch {
+            (
+                false,
+                "requirements review superseded by goal reset or reaim".to_string(),
+                state.workflow.stage.as_str(),
+            )
+        } else {
+            workflow::note_requirements(&mut state.workflow, &text, approved);
+            (approved, feedback, state.workflow.stage.as_str())
         }
-        workflow::note_requirements(&mut state.workflow, &text, approved);
-        state.workflow.stage.as_str()
     };
     log_hook(
         &app,
@@ -2530,7 +2277,7 @@ async fn jev_requirements(
         0.0,
         0.0,
     );
-    Json(json!({"approved": approved, "feedback": feedback, "stage": stage}))
+    Json(json!({"approved": approved, "feedback": feedback, "stage": stage})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2539,30 +2286,54 @@ struct PlanBody {
     plan: String,
 }
 
-async fn jev_plan(State(app): State<ProxyApp>, Json(req): Json<PlanBody>) -> impl IntoResponse {
-    let pinned = lock(&app.inner.state).workflow.pinned_prompt.clone();
-    let requirements = lock(&app.inner.state)
-        .workflow
-        .approved_requirements
-        .clone()
-        .unwrap_or_default();
-    let submission = format!("requirements:\n{requirements}\nplan:\n{}", req.plan);
+async fn jev_plan(
+    State(app): State<ProxyApp>,
+    Json(req): Json<PlanBody>,
+) -> axum::response::Response {
+    if req.plan.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "plan must not be empty").into_response();
+    }
+    if req.plan.len() > 16384 {
+        return (StatusCode::BAD_REQUEST, "plan exceeds 16384 bytes").into_response();
+    }
+    let (pinned, requirements, epoch) = {
+        let state = lock(&app.inner.state);
+        (
+            state.workflow.pinned_prompt.clone(),
+            state
+                .workflow
+                .approved_requirements
+                .clone()
+                .unwrap_or_default(),
+            state.workflow.epoch,
+        )
+    };
     let judged = workflow::judge_approved(
         &app.inner.egress,
         &app.inner.settings,
+        &app.worker_session(),
         "plan",
         &pinned,
-        &submission,
+        &requirements,
+        &req.plan,
     )
     .await;
     let (approved, feedback) = match judged {
         Ok(pair) => pair,
         Err(err) => (false, format!("plan check unavailable ({err})")),
     };
-    let stage = {
+    let (approved, feedback, stage) = {
         let mut state = lock(&app.inner.state);
-        workflow::note_plan(&mut state.workflow, &req.plan, approved);
-        state.workflow.stage.as_str()
+        if state.workflow.epoch != epoch {
+            (
+                false,
+                "plan review superseded by goal reset or reaim".to_string(),
+                state.workflow.stage.as_str(),
+            )
+        } else {
+            workflow::note_plan(&mut state.workflow, &req.plan, approved);
+            (approved, feedback, state.workflow.stage.as_str())
+        }
     };
     log_hook(
         &app,
@@ -2579,7 +2350,7 @@ async fn jev_plan(State(app): State<ProxyApp>, Json(req): Json<PlanBody>) -> imp
         0.0,
         0.0,
     );
-    Json(json!({"approved": approved, "feedback": feedback, "stage": stage}))
+    Json(json!({"approved": approved, "feedback": feedback, "stage": stage})).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2623,141 +2394,23 @@ async fn jev_post_execute(
         )
     };
     if let Some(steer) = &update.steer {
-        log_hook(
-            &app, "workflow", "course", "stop", "drift", "enforce", "local", steer, "", &req.tool,
-            0.0, 1.0, 0.0,
-        );
+        if update.advisory {
+            log_hook(
+                &app, "workflow", "course", "advise", "none", "advisory", "local", steer, "",
+                &req.tool, 0.0, 0.0, 0.0,
+            );
+        } else {
+            log_hook(
+                &app, "workflow", "course", "stop", "drift", "enforce", "local", steer, "",
+                &req.tool, 0.0, 1.0, 0.0,
+            );
+        }
     }
     Json(json!({
         "steer": update.steer,
         "stage": update.stage.as_str(),
         "consecutive_stop_signals": lock(&app.inner.state).workflow.consecutive_stop_signals,
     }))
-}
-
-#[derive(Deserialize)]
-struct AcceptBody {
-    #[serde(default)]
-    summary: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    diff: String,
-    #[serde(default)]
-    workspace: String,
-}
-
-async fn jev_accept(State(app): State<ProxyApp>, Json(req): Json<AcceptBody>) -> impl IntoResponse {
-    let workspace = {
-        let mut state = lock(&app.inner.state);
-        if !req.workspace.is_empty() {
-            state.workflow.workspace = req.workspace.clone();
-        }
-        state.workflow.workspace.clone()
-    };
-    if lock(&app.inner.state).workflow.acceptance_closed {
-        let warning = lock(&app.inner.state)
-            .workflow
-            .acceptance_warning
-            .clone()
-            .unwrap_or_else(|| "[jev: ACCEPTANCE FAILED]".into());
-        return Json(json!({
-            "pass": false,
-            "approved": false,
-            "allow_completion": true,
-            "feedback": warning,
-            "stage": "done",
-            "warning": warning,
-            "findings": [],
-        }));
-    }
-    let blocked = {
-        let state = lock(&app.inner.state);
-        workflow::deterministic_accept_block(&state.workflow)
-    };
-    let report: AcceptReport = if blocked.is_some() {
-        let mut state = lock(&app.inner.state);
-        workflow::finish_accept(
-            &mut state.workflow,
-            &app.inner.settings,
-            Ok(workflow::AcceptJson {
-                verdict: "FAIL".into(),
-                summary: String::new(),
-                findings: Vec::new(),
-            }),
-        )
-    } else {
-        let snapshot = {
-            let state = lock(&app.inner.state);
-            state.workflow.clone()
-        };
-        // Prefer the proxy's own git snapshot whenever the workspace is known
-        // so a worker-supplied status or diff cannot replace it.
-        let (status, diff) = if workspace.trim().is_empty() {
-            (req.status.clone(), req.diff.clone())
-        } else {
-            let workspace = workspace.clone();
-            tokio::task::spawn_blocking(move || crate::audit::accept_ground_truth(&workspace))
-                .await
-                .unwrap_or_else(|_| {
-                    (
-                        "(unavailable: git snapshot task failed)".to_string(),
-                        "(unavailable)".to_string(),
-                    )
-                })
-        };
-        let reviewed = workflow::review_acceptance(
-            &app.inner.egress,
-            &app.inner.settings,
-            &snapshot,
-            &req.summary,
-            &status,
-            &diff,
-            // A jev_review PASS since the last edit already covered the
-            // diff; acceptance then checks only the requirements.
-            !snapshot.review_passed_since_edit,
-        )
-        .await;
-        let mut state = lock(&app.inner.state);
-        workflow::finish_accept(&mut state.workflow, &app.inner.settings, reviewed)
-    };
-    log_hook(
-        &app,
-        "workflow",
-        "accept",
-        if report.pass { "PASS" } else { "FAIL" },
-        "acceptance",
-        if report.allow_completion {
-            "allow"
-        } else {
-            "deny"
-        },
-        "judge",
-        &report.feedback,
-        "",
-        "",
-        0.0,
-        0.0,
-        0.0,
-    );
-    Json(accept_json(&report))
-}
-
-fn accept_json(report: &AcceptReport) -> Value {
-    json!({
-        "pass": report.pass,
-        "approved": report.pass,
-        "allow_completion": report.allow_completion,
-        "feedback": report.feedback,
-        "stage": report.stage.as_str(),
-        "warning": report.warning,
-        "findings": report.findings.iter().map(|finding| json!({
-            "requirement": finding.requirement,
-            "category": finding.category,
-            "detail": finding.detail,
-            "required_fix": finding.required_fix,
-        })).collect::<Vec<_>>(),
-    })
 }
 
 #[derive(Deserialize)]
@@ -2768,21 +2421,82 @@ struct ControlBody {
 
 async fn jev_control(
     State(app): State<ProxyApp>,
+    headers: HeaderMap,
     Json(req): Json<ControlBody>,
-) -> impl IntoResponse {
-    let mut state = lock(&app.inner.state);
-    let applied = workflow::control(&mut state.workflow, &req.command);
+) -> axum::response::Response {
+    if let Some(expected) = &app.inner.settings.control_token {
+        if !control_authorized(&headers, expected) {
+            return (
+                StatusCode::FORBIDDEN,
+                "missing or invalid x-jev-control-token",
+            )
+                .into_response();
+        }
+    }
+    let (applied, stage, triage, bypass, dirty) = {
+        let mut state = lock(&app.inner.state);
+        let applied = workflow::control(&mut state.workflow, &req.command);
+        if applied == "reset" {
+            state.reset_session();
+        }
+        (
+            applied,
+            state.workflow.stage.as_str(),
+            state.workflow.triage.clone(),
+            state.workflow.bypass,
+            state.workflow.dirty_since_last_verification,
+        )
+    };
+    if applied == "reset" {
+        *lock(&app.inner.pending_note) = None;
+        *lock(&app.inner.pending_enforce) = None;
+        *lock(&app.inner.last_verdict) = None;
+        *lock(&app.inner.advisory) = AdvisoryGate::default();
+    }
     Json(json!({
         "command": applied,
-        "stage": state.workflow.stage.as_str(),
-        "triage": state.workflow.triage.clone(),
-        "bypass": state.workflow.bypass,
+        "stage": stage,
+        "triage": triage,
+        "bypass": bypass,
         "per_turn_judge": app.inner.settings.per_turn_judge,
-        "dirty": state.workflow.dirty_since_last_verification,
-        "accepted": state.workflow.accepted,
-        "dirty_since_last_verification": state.workflow.dirty_since_last_verification,
-        "acceptance_attempts": state.workflow.acceptance_attempts,
+        "dirty": dirty,
+        "dirty_since_last_verification": dirty,
     }))
+    .into_response()
+}
+
+/// Constant-time-ish comparison for the local control token. The proxy is
+/// loopback-only, but keeping the comparison length-blind avoids leaking the
+/// token prefix through timing.
+fn control_authorized(headers: &HeaderMap, expected: &str) -> bool {
+    let provided = headers
+        .get("x-jev-control-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| {
+                    value
+                        .strip_prefix("Bearer ")
+                        .or_else(|| value.strip_prefix("bearer "))
+                })
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    provided.is_some_and(|provided| token_eq(provided.as_bytes(), expected.as_bytes()))
+}
+
+fn token_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for index in 0..left.len().max(right.len()) {
+        let a = left.get(index).copied().unwrap_or(0);
+        let b = right.get(index).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
 }
 
 fn guard_subject(req: &GuardBody) -> String {
@@ -2911,8 +2625,28 @@ fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
             return None;
         }
     }
-    match OpenOptions::new().create(true).append(true).open(path) {
-        Ok(file) => Some(file),
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(file) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = file.metadata() {
+                    let mut perms = meta.permissions();
+                    if perms.mode() & 0o777 != 0o600 {
+                        perms.set_mode(0o600);
+                        let _ = std::fs::set_permissions(path, perms);
+                    }
+                }
+            }
+            Some(file)
+        }
         Err(err) => {
             eprintln!(
                 "jev-proxy: could not open {} ({err}); verdicts will not be logged",
@@ -2920,5 +2654,28 @@ fn open_log(path: &std::path::Path) -> Option<std::fs::File> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_checkpoint_match_is_a_substring() {
+        assert!(worker_model_pinned(
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash"
+        ));
+        assert!(!worker_model_pinned(
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash:latest"
+        ));
+        assert!(!worker_model_pinned("deepseek-v4.1-flash", "latest"));
+        assert!(!worker_model_pinned(
+            "deepseek-v4.1-flash",
+            "deepseek-v4-pro"
+        ));
+        assert!(worker_model_pinned("", "deepseek-v4-pro"));
     }
 }
