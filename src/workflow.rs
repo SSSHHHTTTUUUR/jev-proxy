@@ -186,10 +186,10 @@ pub fn note_plan(state: &mut Workflow, text: &str, approved: bool) {
     }
 }
 
-/// Apply a `jev_triage` classification. `trivial` unlocks writes straight
-/// from `idle`; `staged` demands requirements and a plan; `read_only` keeps
-/// the session idle. Only an idle session moves: a re-triage after approval
-/// must not roll the stage back.
+/// Apply a `jev_triage` classification. `trivial` unlocks writes from
+/// `idle`, `requirements`, or `plan`; `staged` demands requirements and a
+/// plan; `read_only` leaves the stage unchanged. A re-triage must never roll
+/// an executing session back.
 pub fn note_triage(state: &mut Workflow, task_summary: &str, classification: &str) {
     if state.pinned_prompt.is_empty() {
         state.pinned_prompt = clip(task_summary, PINNED_PROMPT_CAP);
@@ -200,7 +200,7 @@ pub fn note_triage(state: &mut Workflow, task_summary: &str, classification: &st
         }
         "trivial" => {
             state.triage = Some("trivial".to_string());
-            if state.stage == Stage::Idle {
+            if matches!(state.stage, Stage::Idle | Stage::Requirements | Stage::Plan) {
                 state.stage = Stage::Execute;
             }
         }
@@ -587,9 +587,9 @@ fn approval_question(kind: &str) -> Value {
     } else {
         json!({
             "type": "choice",
-            "instructions": "Does this implementation plan concretely cover every approved requirement and constraint? yes means each item has a step. Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed.",
+            "instructions": "This plan is submitted before execution: writes and mutating commands are still locked, so it cannot contain execution output. Does it concretely cover every approved requirement and constraint with executable steps, including the post-execution verification and reporting commands that will run after approval? Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. Missing commit hashes, command output, test logs, or a final clean-status report are not gaps: those artifacts can only exist after this plan is approved and executed. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed.",
             "criteria": {
-                "yes": "Every approved item has a concrete step; researched specifics are expected.",
+                "yes": "Every approved item has a concrete pre-execution step, including planned post-execution verification and reporting; missing execution output is not a gap.",
                 "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed."
             }
         })
@@ -633,18 +633,51 @@ async fn rejection_feedback(
 /// separate from the Decisions call so the token budget and the redaction
 /// surface are easy to review.
 fn rejection_feedback_payload(kind: &str, pinned: &str, text: &str) -> Value {
+    let pre_execution = if matches!(kind, "requirements" | "plan") {
+        " The submission is a pre-execution specification or plan: writes and mutating commands \
+         are still locked. Do not flag missing execution results (commit hashes, command or test \
+         output, runtime logs, or a completed final state) as gaps; those artifacts cannot exist \
+         yet."
+    } else {
+        ""
+    };
     json!({
         "model": REVIEW_MODEL,
         "temperature": 0,
         "max_tokens": REVIEW_MAX_TOKENS,
         "messages": [
-            {"role": "system", "content": "A staged supervisor rejected a worker's submission without recording a reason. Read the pinned prompt and the submission, then answer with 1-3 short bullet lines, each starting with '-', naming exactly what is missing or contradicted. No preamble, no JSON, and do not restate the submission."},
+            {"role": "system", "content": format!("A staged supervisor rejected a worker's submission without recording a reason. Read the pinned prompt and the submission, then answer with 1-3 short bullet lines, each starting with '-', naming exactly what is missing or contradicted. No preamble, no JSON, and do not restate the submission.{pre_execution}")},
             {"role": "user", "content": format!(
                 "kind: {kind}\n\npinned prompt:\n{}\n\nsubmission:\n{}",
                 clip(pinned, PINNED_PROMPT_CAP),
                 clip(text, REQUIREMENTS_STATE_CAP),
             )}
         ]
+    })
+}
+
+/// The bounded triage question. Kept separate from the network call so the
+/// classification criteria can be unit-tested directly.
+fn triage_payload(model: &str, pinned: &str, task_summary: &str, proposed_path: &str) -> Value {
+    json!({
+        "model": model,
+        "state": {
+            "kind": "triage",
+            "pinned_prompt": clip(pinned, PINNED_PROMPT_CAP),
+            "task_summary": clip(task_summary, 4000),
+            "proposed_path": clip(proposed_path, 32),
+        },
+        "questions": {
+            "classification": {
+                "type": "choice",
+                "instructions": "Classify this task. read_only means no file writes are needed: reading, answering, or auditing only. trivial means a mechanical task with no architectural risk, where requirements and a plan would be overhead: a small self-contained edit (a typo, a README line, a one-line fix), or a VCS-only task that stages and commits already-verified changes without modifying source files. staged means the task changes behavior or structure and requirements plus a plan should be approved before any edit.",
+                "criteria": {
+                    "read_only": "The task needs no writes; keep the session idle.",
+                    "trivial": "A tiny self-contained edit, or mechanical staging/committing of already-verified changes with no source edits; unlock writes without a plan.",
+                    "staged": "Real implementation work; lock writes until requirements and a plan pass."
+                }
+            }
+        }
     })
 }
 
@@ -657,26 +690,7 @@ pub async fn judge_triage(
     task_summary: &str,
     proposed_path: &str,
 ) -> Result<(String, String), String> {
-    let payload = json!({
-        "model": settings.model,
-        "state": {
-            "kind": "triage",
-            "pinned_prompt": clip(pinned, PINNED_PROMPT_CAP),
-            "task_summary": clip(task_summary, 4000),
-            "proposed_path": clip(proposed_path, 32),
-        },
-        "questions": {
-            "classification": {
-                "type": "choice",
-                "instructions": "Classify this task. read_only means no file writes are needed: reading, answering, or auditing only. trivial means a small self-contained edit (a typo, a README line, a one-line fix) with no architectural risk, where requirements and a plan would be overhead. staged means the task changes behavior or structure and requirements plus a plan should be approved before any edit.",
-                "criteria": {
-                    "read_only": "The task needs no writes; keep the session idle.",
-                    "trivial": "A tiny self-contained edit; unlock writes without a plan.",
-                    "staged": "Real implementation work; lock writes until requirements and a plan pass."
-                }
-            }
-        }
-    });
+    let payload = triage_payload(&settings.model, pinned, task_summary, proposed_path);
     let body = post_decision(egress, settings, payload).await?;
     let answer = answer_of(&body, "classification");
     let classification = match answer.choice.as_str() {
@@ -1476,6 +1490,31 @@ mod tests {
     }
 
     #[test]
+    fn trivial_triage_unlocks_execute_from_requirements_and_plan() {
+        let settings = staged();
+        for stage in [Stage::Idle, Stage::Requirements, Stage::Plan] {
+            let mut state = Workflow {
+                stage,
+                ..Workflow::default()
+            };
+            note_triage(&mut state, "stage and commit verified changes", "trivial");
+            assert_eq!(state.stage, Stage::Execute, "{stage:?}");
+            assert_eq!(state.triage.as_deref(), Some("trivial"));
+            assert_eq!(pre_execute(&state, &settings, "edit", "").action, "allow");
+        }
+
+        // Later triage answers must not lock an executing session again.
+        let mut executing = Workflow {
+            stage: Stage::Execute,
+            ..Workflow::default()
+        };
+        note_triage(&mut executing, "audit the parser", "read_only");
+        assert_eq!(executing.stage, Stage::Execute);
+        note_triage(&mut executing, "migrate the config layer", "staged");
+        assert_eq!(executing.stage, Stage::Execute);
+    }
+
+    #[test]
     fn course_check_resets_or_increments_the_stop_counter() {
         let mut state = Workflow {
             stage: Stage::Execute,
@@ -1775,6 +1814,63 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn approval_question_plan_is_pre_execution() {
+        let question = approval_question("plan").to_string();
+        assert!(question.contains("before execution"), "{question}");
+        assert!(question.contains("pre-execution"), "{question}");
+        assert!(question.contains("commit hashes"), "{question}");
+        assert!(question.contains("command output"), "{question}");
+        assert!(question.contains("not gaps"), "{question}");
+    }
+
+    #[test]
+    fn rejection_feedback_payload_marks_documents_as_pre_execution() {
+        for kind in ["requirements", "plan"] {
+            let payload = rejection_feedback_payload(kind, "pinned prompt", "submission text");
+            let system = payload["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(system.contains("pre-execution"), "{kind}: {system}");
+            assert!(system.contains("commit hashes"), "{kind}: {system}");
+            assert!(system.contains("Do not flag"), "{kind}: {system}");
+            let user = payload["messages"][1]["content"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(user.contains("pinned prompt"), "{kind}: {user}");
+            assert!(user.contains("submission text"), "{kind}: {user}");
+        }
+    }
+
+    #[test]
+    fn triage_prompt_includes_mechanical_vcs_tasks() {
+        let payload = triage_payload(
+            "test-model",
+            "stage and commit the verified changes",
+            "stage and commit the verified changes",
+            "staged",
+        );
+        let question = &payload["questions"]["classification"];
+        let instructions = question["instructions"].as_str().unwrap_or_default();
+        let trivial = question["criteria"]["trivial"].as_str().unwrap_or_default();
+        for text in [instructions, trivial] {
+            assert!(text.contains("mechanical"), "{text}");
+            assert!(text.contains("commit"), "{text}");
+            assert!(
+                text.contains("without modifying source files") || text.contains("no source edits"),
+                "{text}"
+            );
+        }
+        assert!(
+            instructions.contains("stages and commits"),
+            "{instructions}"
+        );
+        assert!(
+            trivial.contains("staging") && trivial.contains("committing"),
+            "{trivial}"
+        );
     }
 
     #[test]

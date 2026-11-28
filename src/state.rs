@@ -422,6 +422,25 @@ fn is_runtime_meta_notice(text: &str) -> bool {
     .any(|needle| action.starts_with(needle))
 }
 
+/// `dsh` asks the worker model to name a session through the normal chat
+/// endpoint. Those requests are background metadata, not human tasks, so they
+/// must never become the pinned goal. Match the shipped instruction wording
+/// plus the common "generate ... session title from history" framing while
+/// leaving ordinary tasks that mention a title alone.
+fn is_title_generation_prompt(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    if lower.starts_with("create a concise title for an ai coding-assistant session")
+        || lower.starts_with("generate the session title from this json array of human messages")
+    {
+        return true;
+    }
+    (lower.starts_with("generate ") || lower.starts_with("create "))
+        && lower.contains("session title")
+        && (lower.contains("human messages")
+            || lower.contains("conversation history")
+            || lower.contains("json array"))
+}
+
 /// Strip a leading runtime notice from one text block. A notice followed by
 /// the real task in the same block (separated by a blank line or newline)
 /// keeps the task; a notice-only block becomes empty.
@@ -429,6 +448,9 @@ fn visible_user_text(text: &str) -> Option<String> {
     let mut rest = text.trim();
     loop {
         if rest.is_empty() {
+            return None;
+        }
+        if is_title_generation_prompt(rest) {
             return None;
         }
         if !is_runtime_meta_notice(rest) {
@@ -1239,6 +1261,65 @@ mod tests {
     #[test]
     fn a_real_task_that_mentions_a_mode_is_not_stripped() {
         let task = "The user changed the mode of the parser; fix it.";
+        let mut state = RollingState::default();
+        state.observe(&json!({"messages": [{"role": "user", "content": task}]}).to_string());
+        assert_eq!(state.goal_text(), task);
+        assert_eq!(state.workflow.pinned_prompt, task);
+    }
+
+    #[test]
+    fn title_generation_request_does_not_pin_a_goal() {
+        let system = "Create a concise title for an AI coding-assistant session from the supplied \
+                      human messages.\nReturn only the title on one line, in plain text.";
+        let framed = "Generate the session title from this JSON array of human messages:\n\
+                      [{\"seq\":1,\"text\":\"Fix the background job tracking.\"}]";
+        for content in [
+            json!(framed),
+            json!([
+                {"type": "text", "text": system},
+                {"type": "text", "text": framed}
+            ]),
+            json!(format!("{system}\n\n{framed}")),
+        ] {
+            let mut state = RollingState::default();
+            state.observe(&json!({"messages": [{"role": "user", "content": content}]}).to_string());
+            assert!(state.goal_text().is_empty(), "{content}");
+            assert!(state.workflow.pinned_prompt.is_empty(), "{content}");
+            assert!(state.plan.is_empty(), "{content}");
+        }
+    }
+
+    #[test]
+    fn title_generation_request_then_real_task_pins_the_real_task() {
+        let framed = "Generate the session title from this JSON array of human messages:\n\
+                      [{\"seq\":1,\"text\":\"Fix the page title in src/ui.rs\"}]";
+        let task = "Fix the page title in src/ui.rs";
+
+        // A title request and the real task can arrive as separate stateless
+        // calls, or the title request can lead an append-only transcript.
+        let mut separate = RollingState::default();
+        separate.observe(&json!({"messages": [{"role": "user", "content": framed}]}).to_string());
+        assert!(separate.goal_text().is_empty());
+        assert!(separate.workflow.pinned_prompt.is_empty());
+        separate.observe(&json!({"messages": [{"role": "user", "content": task}]}).to_string());
+        assert_eq!(separate.goal_text(), task);
+        assert_eq!(separate.workflow.pinned_prompt, task);
+
+        let mut leading = RollingState::default();
+        leading.observe(
+            &json!({"messages": [
+                {"role": "user", "content": framed},
+                {"role": "user", "content": task}
+            ]})
+            .to_string(),
+        );
+        assert_eq!(leading.goal_text(), task);
+        assert_eq!(leading.workflow.pinned_prompt, task);
+    }
+
+    #[test]
+    fn a_real_task_that_mentions_title_is_still_pinned() {
+        let task = "Fix the page title in src/ui.rs";
         let mut state = RollingState::default();
         state.observe(&json!({"messages": [{"role": "user", "content": task}]}).to_string());
         assert_eq!(state.goal_text(), task);

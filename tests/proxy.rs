@@ -1743,6 +1743,48 @@ async fn runtime_notice_is_not_pinned_as_the_requirements_goal() {
 }
 
 #[tokio::test]
+async fn session_title_generation_request_is_not_pinned() {
+    let task = "Fix the page title in src/ui.rs";
+    let title_request = "Generate the session title from this JSON array of human messages:\n\
+                         [{\"seq\":1,\"text\":\"Fix the page title in src/ui.rs\"}]";
+    let origin = spawn_chat_origin().await;
+    let proxy = spawn_forward_proxy().await;
+    let (decisions, bodies) = spawn_decisions_recording(vec![approved_choice(true, "ok")]).await;
+    let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
+    settings.workflow_mode = WorkflowMode::Staged;
+    settings.decisions_url = decisions;
+    settings.tui_notice = TuiNotice::Off;
+    settings.verdicts_path = verdict_path("session-title");
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    for content in [title_request, task] {
+        let body = serde_json::json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": content}]
+        });
+        let _ = post_stream(&client, &app, &body).await;
+    }
+
+    let approved = post_json(
+        &client,
+        &app,
+        "/jev/requirements",
+        &serde_json::json!({"requirements": "functional: change the page title"}),
+    )
+    .await;
+    assert_eq!(approved["approved"], true, "{approved}");
+
+    let bodies = bodies.lock().await;
+    let pinned = bodies[0]["state"]["pinned_prompt"].as_str().unwrap_or("");
+    assert_eq!(pinned, task, "pinned={pinned}");
+    assert!(
+        !pinned.contains("session title"),
+        "title prompt leaked into {pinned}"
+    );
+}
+
+#[tokio::test]
 async fn rejection_without_a_reason_returns_concrete_feedback() {
     let proxy = spawn_forward_proxy().await;
     // The Decisions API answers `no` but never populates the reason.
