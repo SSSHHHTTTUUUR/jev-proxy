@@ -1485,11 +1485,11 @@ pub(crate) fn command_base(token: &str) -> &str {
 pub fn is_verifier(command: &str) -> bool {
     segments(command)
         .iter()
-        .any(|segment| verifier_tokens(&tokenize(segment)))
+        .any(|segment| verifier_tokens(&tokenize(segment), 0))
 }
 
-fn verifier_tokens(tokens: &[String]) -> bool {
-    if tokens.is_empty() {
+fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
+    if depth > 4 || tokens.is_empty() {
         return false;
     }
     // `env -S "cargo test"` is a verifier once the split string is parsed.
@@ -1497,7 +1497,8 @@ fn verifier_tokens(tokens: &[String]) -> bool {
     // (`env -S "cargo test && rm -f x"`) out of the pure-verifier path.
     if let Some(payload) = env_split_string_command(tokens) {
         let payload_segments = segments(&payload);
-        return payload_segments.len() == 1 && verifier_tokens(&tokenize(payload_segments[0]));
+        return payload_segments.len() == 1
+            && verifier_tokens(&tokenize(payload_segments[0]), depth.saturating_add(1));
     }
     let unwrapped = unwrap_command_tokens(tokens);
     let Some(head) = unwrapped.first().map(|token| command_base(token)) else {
@@ -1505,10 +1506,69 @@ fn verifier_tokens(tokens: &[String]) -> bool {
     };
     match head {
         "cargo" => cargo_verifier(unwrapped),
-        "nix" => nix_verifier(unwrapped),
+        "nix" => nix_verifier(unwrapped, depth),
+        "node" => node_test_verifier(unwrapped),
         "check-local.sh" => true,
         _ => false,
     }
+}
+
+/// `node --test ...` runs Node's test runner. Only `--test` before `--` or
+/// the first positional script counts; `node script.mjs --test` passes the
+/// flag to the script, not to Node.
+fn node_test_verifier(tokens: &[String]) -> bool {
+    let mut saw_test = false;
+    let mut i = 1;
+    while let Some(token) = tokens.get(i) {
+        match token.as_str() {
+            "--" => return saw_test,
+            "--test" => {
+                saw_test = true;
+                i += 1;
+                continue;
+            }
+            "-e" | "--eval" | "-p" | "--print" | "-v" | "--version" | "-h" | "--help" | "-c"
+            | "--check" => return false,
+            _ => {}
+        }
+        if token.starts_with("--eval=")
+            || token.starts_with("--print=")
+            || token.starts_with("--test=")
+        {
+            return false;
+        }
+        if matches!(
+            token.as_str(),
+            "-r" | "--require"
+                | "--import"
+                | "-C"
+                | "--conditions"
+                | "--loader"
+                | "--experimental-loader"
+                | "--input-type"
+                | "--env-file"
+                | "--watch-path"
+                | "--title"
+                | "--test-reporter"
+                | "--test-reporter-destination"
+                | "--test-name-pattern"
+                | "--test-skip-pattern"
+                | "--test-timeout"
+                | "--test-concurrency"
+        ) {
+            i += 2;
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            i += 1;
+            continue;
+        }
+        if !saw_test {
+            return false;
+        }
+        i += 1;
+    }
+    saw_test
 }
 
 /// The cargo subcommand is the first token that is not an option or a
@@ -1548,14 +1608,17 @@ fn cargo_verifier(tokens: &[String]) -> bool {
 
 /// `nix flake check`, or a verifier wrapped by `nix develop --command`.
 /// `nix develop` on its own opens a shell and verifies nothing.
-fn nix_verifier(tokens: &[String]) -> bool {
+fn nix_verifier(tokens: &[String], depth: u8) -> bool {
     match tokens.get(1).map(String::as_str) {
         Some("flake") => tokens.get(2).map(String::as_str) == Some("check"),
         Some("develop") => {
-            let Some(command) = tokens.iter().position(|token| token == "--command") else {
+            let Some(command) = tokens
+                .iter()
+                .position(|token| token == "--command" || token == "-c")
+            else {
                 return false;
             };
-            verifier_tokens(&tokens[command + 1..])
+            verifier_tokens(&tokens[command + 1..], depth.saturating_add(1))
         }
         _ => false,
     }
@@ -1805,6 +1868,50 @@ mod tests {
         // not, so `env -S "cargo test && rm ..."` cannot clear the dirty flag.
         assert!(is_verifier("env -S 'cargo test'"));
         assert!(!is_verifier("env -S 'cargo test && rm -f src/tmp.rs'"));
+    }
+
+    #[test]
+    fn node_test_is_token_aware_and_nix_short_command_works() {
+        assert!(is_verifier("node --test"));
+        assert!(is_verifier("node --test tests/jev.test.mjs"));
+        assert!(is_verifier("node --test --test-reporter spec"));
+        assert!(is_verifier("node --conditions=development --test"));
+        assert!(is_verifier("node -r ./setup.mjs --test"));
+        assert!(!is_verifier("node script.mjs --test"));
+        assert!(!is_verifier("node -e 'console.log(\"--test\")'"));
+        assert!(!is_verifier("node --eval='console.log(\"--test\")'"));
+        assert!(!is_verifier("node -e 'process.exit(0)' --test"));
+        assert!(!is_verifier("node --eval='process.exit(0)' --test"));
+        assert!(!is_verifier("node -p '1' --test"));
+        assert!(!is_verifier("node --version --test"));
+        assert!(!is_verifier("node --test --version"));
+        assert!(!is_verifier("node --test -h"));
+        assert!(!is_verifier("node -- --test"));
+        assert!(is_verifier("node --test -- tests/jev.test.mjs"));
+        assert!(!is_verifier(
+            "node --test-name-pattern foo tests/jev.test.mjs"
+        ));
+        assert!(!is_verifier("node --version"));
+
+        assert!(is_verifier("nix develop -c cargo test --locked"));
+        assert!(!is_verifier("nix develop -c cargo run -- test"));
+        assert!(!is_verifier("cargo fmt"));
+        assert!(!is_verifier("cargo fmt --check"));
+    }
+
+    #[test]
+    fn verifier_recursion_is_bounded() {
+        let mut four = String::new();
+        for _ in 0..4 {
+            four.push_str("nix develop --command ");
+        }
+        assert!(is_verifier(&format!("{four}cargo test")));
+
+        let mut five = String::new();
+        for _ in 0..5 {
+            five.push_str("nix develop --command ");
+        }
+        assert!(!is_verifier(&format!("{five}cargo test")));
     }
 
     #[test]

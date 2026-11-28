@@ -1681,6 +1681,68 @@ async fn approvals_send_separate_bounded_state_fields() {
 }
 
 #[tokio::test]
+async fn runtime_notice_is_not_pinned_as_the_requirements_goal() {
+    let notice = "The user changed the approval policy from 'ask the user for approval' to \
+                  'never ask the user for approval'.";
+    let task = "Fix the background job tracking.";
+    let layouts = [
+        (
+            "separate",
+            serde_json::json!([
+                {"role": "user", "content": notice},
+                {"role": "user", "content": task}
+            ]),
+        ),
+        (
+            "multiblock",
+            serde_json::json!([{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": notice},
+                    {"type": "text", "text": task}
+                ]
+            }]),
+        ),
+    ];
+    for (label, messages) in layouts {
+        let origin = spawn_chat_origin().await;
+        let proxy = spawn_forward_proxy().await;
+        let (decisions, bodies) =
+            spawn_decisions_recording(vec![approved_choice(true, "ok")]).await;
+        let mut settings = Settings::for_test(&proxy, &origin, Mode::Shadow);
+        settings.workflow_mode = WorkflowMode::Staged;
+        settings.decisions_url = decisions;
+        settings.tui_notice = TuiNotice::Off;
+        settings.verdicts_path = verdict_path(&format!("runtime-notice-{label}"));
+        let app = serve(settings).await;
+        let client = direct_client();
+
+        let _ = post_stream(
+            &client,
+            &app,
+            &serde_json::json!({"stream": true, "messages": messages}),
+        )
+        .await;
+        let approved = post_json(
+            &client,
+            &app,
+            "/jev/requirements",
+            &serde_json::json!({"requirements": "functional: fix it"}),
+        )
+        .await;
+        assert_eq!(approved["approved"], true, "{label}: {approved}");
+
+        let bodies = bodies.lock().await;
+        let pinned = bodies[0]["state"]["pinned_prompt"].as_str().unwrap_or("");
+        assert_eq!(pinned, task, "{label}: pinned={pinned}");
+        assert!(
+            !pinned.contains("approval policy"),
+            "{label}: notice leaked into {pinned}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejection_without_a_reason_returns_concrete_feedback() {
     let proxy = spawn_forward_proxy().await;
     // The Decisions API answers `no` but never populates the reason.

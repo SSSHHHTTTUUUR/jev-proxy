@@ -393,6 +393,57 @@ fn real_user_text(msg: &Value) -> Option<String> {
     }
 }
 
+/// dsh injects runtime policy switches as a leading user message or a leading
+/// text block. They are metadata, not the task; pin the next substantive text.
+fn is_runtime_meta_notice(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    if lower.starts_with("[runtime]") || lower.starts_with("[dsh runtime]") {
+        return true;
+    }
+    let action = lower
+        .strip_prefix("the user changed ")
+        .or_else(|| lower.strip_prefix("the user switched "))
+        .or_else(|| lower.strip_prefix("the user set "));
+    let Some(action) = action else {
+        return false;
+    };
+    let action = action.strip_prefix("the ").unwrap_or(action);
+    [
+        "approval policy",
+        "approval mode",
+        "runtime policy",
+        "runtime mode",
+        "sandbox policy",
+        "sandbox mode",
+        "permission policy",
+        "permission mode",
+    ]
+    .iter()
+    .any(|needle| action.starts_with(needle))
+}
+
+/// Strip a leading runtime notice from one text block. A notice followed by
+/// the real task in the same block (separated by a blank line or newline)
+/// keeps the task; a notice-only block becomes empty.
+fn visible_user_text(text: &str) -> Option<String> {
+    let mut rest = text.trim();
+    loop {
+        if rest.is_empty() {
+            return None;
+        }
+        if !is_runtime_meta_notice(rest) {
+            return Some(rest.to_string());
+        }
+        let Some((first, tail)) = rest.split_once('\n') else {
+            return None;
+        };
+        if !is_runtime_meta_notice(first) || tail.trim().is_empty() {
+            return None;
+        }
+        rest = tail.trim();
+    }
+}
+
 fn is_proxy_note(text: &str) -> bool {
     text.trim_start().starts_with("[jev]")
 }
@@ -939,15 +990,28 @@ fn one_line(text: &str) -> String {
 
 fn message_text(msg: &Value) -> Option<String> {
     match msg.get("content")? {
-        Value::String(text) => Some(text.clone()),
+        Value::String(text) => visible_user_text(text),
         Value::Array(parts) => {
             let mut acc = String::new();
+            let mut seen_real = false;
             for part in parts {
                 if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                    let visible = if seen_real {
+                        Some(text.trim().to_string())
+                    } else {
+                        visible_user_text(text)
+                    };
+                    let Some(visible) = visible else {
+                        continue;
+                    };
+                    if visible.is_empty() {
+                        continue;
+                    }
                     if !acc.is_empty() {
                         acc.push('\n');
                     }
-                    acc.push_str(text);
+                    acc.push_str(&visible);
+                    seen_real = true;
                 }
             }
             if acc.is_empty() {
@@ -1110,6 +1174,75 @@ mod tests {
         let value: Value = serde_json::from_str(&state.render(4096)).unwrap();
         assert_eq!(value["pinned"]["objective"], "original request");
         assert_eq!(value["plan"], "original request");
+    }
+
+    #[test]
+    fn runtime_notice_only_does_not_pin_a_goal() {
+        let notice = "The user changed the approval policy from 'ask the user for approval' to \
+                      'never ask the user for approval'.";
+        let mut state = RollingState::default();
+        state.observe(&json!({"messages": [{"role": "user", "content": notice}]}).to_string());
+        assert!(state.goal_text().is_empty());
+        assert!(state.workflow.pinned_prompt.is_empty());
+    }
+
+    #[test]
+    fn runtime_notice_then_real_message_pins_the_real_task() {
+        let notice = "The user changed the approval policy from 'ask the user for approval' to \
+                      'never ask the user for approval'.";
+        let task = "Fix the background job tracking.";
+        let mut state = RollingState::default();
+        state.observe(&json!({"messages": [{"role": "user", "content": notice}]}).to_string());
+        state.observe(
+            &json!({"messages": [
+                {"role": "user", "content": notice},
+                {"role": "user", "content": task}
+            ]})
+            .to_string(),
+        );
+        assert_eq!(state.goal_text(), task);
+        assert_eq!(state.workflow.pinned_prompt, task);
+    }
+
+    #[test]
+    fn runtime_notice_block_inside_a_user_message_is_skipped() {
+        let notice = "The user changed the approval policy from 'ask the user for approval' to \
+                      'never ask the user for approval'.";
+        let task = "Fix the background job tracking.";
+        for content in [
+            json!([
+                {"type": "text", "text": notice},
+                {"type": "text", "text": task}
+            ]),
+            json!(format!("{notice}\n\n{task}")),
+            json!(format!("{notice}\n{notice}\n\n{task}")),
+        ] {
+            let mut state = RollingState::default();
+            state.observe(&json!({"messages": [{"role": "user", "content": content}]}).to_string());
+            assert_eq!(state.goal_text(), task);
+            assert_eq!(state.workflow.pinned_prompt, task);
+            assert!(!state.workflow.pinned_prompt.contains("approval policy"));
+        }
+
+        // The notice shares a line boundary with the task, and the task has
+        // its own paragraph breaks. Splitting on "\n\n" first would treat the
+        // first task paragraph as part of the notice and drop it.
+        let content = json!(format!("{notice}\n{task}\n\nDetails: foo"));
+        let expected = format!("{task}\n\nDetails: foo");
+        let mut state = RollingState::default();
+        state.observe(&json!({"messages": [{"role": "user", "content": content}]}).to_string());
+        assert_eq!(state.goal_text(), expected);
+        assert_eq!(state.workflow.pinned_prompt, expected);
+        assert!(state.workflow.pinned_prompt.contains(task));
+    }
+
+    #[test]
+    fn a_real_task_that_mentions_a_mode_is_not_stripped() {
+        let task = "The user changed the mode of the parser; fix it.";
+        let mut state = RollingState::default();
+        state.observe(&json!({"messages": [{"role": "user", "content": task}]}).to_string());
+        assert_eq!(state.goal_text(), task);
+        assert_eq!(state.workflow.pinned_prompt, task);
     }
 
     fn bash_message(command: &str) -> Value {

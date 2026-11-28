@@ -1019,6 +1019,7 @@ fn read_only_segment(segment: &str) -> bool {
     let head = policy::command_base(first).to_ascii_lowercase();
     match head.as_str() {
         "git" => read_only_git(&tokens),
+        "cargo" => read_only_cargo(&tokens),
         // `set -e` and friends only change shell options; they never touch a
         // file or the network.
         "set" => harmless_set(&tokens),
@@ -1228,6 +1229,38 @@ fn skip_sed_address(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// `cargo fmt --check` only inspects formatting. A plain `cargo fmt` rewrites
+/// files and stays mutating. Leading `+toolchain` and cargo global options are
+/// skipped before the subcommand is checked; `fmt` must be followed by a
+/// `--check` token (including after `--`).
+fn read_only_cargo(tokens: &[String]) -> bool {
+    let mut index = 1;
+    while let Some(token) = tokens.get(index) {
+        if token.starts_with('+') {
+            index += 1;
+        } else if matches!(
+            token.as_str(),
+            "--color" | "--config" | "-C" | "--explain" | "-Z"
+        ) {
+            index += 2;
+        } else if token.starts_with("--color=")
+            || token.starts_with("--config=")
+            || token.starts_with("--explain=")
+            || (token.starts_with("-C") && token.len() > 2)
+            || (token.starts_with("-Z") && token.len() > 2)
+            || (token.starts_with('-') && token != "--")
+        {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if tokens.get(index).map(String::as_str) != Some("fmt") {
+        return false;
+    }
+    tokens[index + 1..].iter().any(|token| token == "--check")
 }
 
 /// A `git` call that only inspects the repository. Leading global options
@@ -1777,6 +1810,9 @@ mod tests {
             "nix flake metadata",
             "nix flake show",
             "nix path-info .#default",
+            "cargo fmt --check",
+            "cargo fmt -- --check",
+            "cargo +nightly fmt --check",
         ] {
             assert!(!is_mutating("bash", command), "{command}");
         }
@@ -1799,9 +1835,134 @@ mod tests {
             "nix eval --expr='builtins.exec []' .#default",
             "nix eval --impure .#default",
             "nix eval --option experimental-features 'nix-command flakes' .#default",
+            "cargo fmt",
+            "cargo test",
+            "cargo build",
         ] {
             assert!(is_mutating("bash", command), "{command}");
         }
+    }
+
+    #[test]
+    fn cargo_fmt_check_is_read_only_and_does_not_clear_dirty() {
+        let settings = staged();
+        let mut state = Workflow::default();
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo fmt --check",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(!state.dirty_since_last_verification);
+
+        state.dirty_since_last_verification = true;
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo fmt -- --check",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            state.dirty_since_last_verification,
+            "fmt --check alone must not clear a dirty tree"
+        );
+
+        state.dirty_since_last_verification = false;
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "cargo fmt",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(state.dirty_since_last_verification);
+
+        for command in [
+            "cargo fmt --check && cargo test",
+            "node --test tests/jev.test.mjs",
+        ] {
+            state.dirty_since_last_verification = true;
+            note_post(
+                &mut state,
+                &settings,
+                PostNote {
+                    tool: "bash",
+                    command,
+                    mutated: false,
+                    exit_code: Some(0),
+                    output_tail: "",
+                    raw_stop: false,
+                },
+            );
+            assert!(
+                !state.dirty_since_last_verification,
+                "{command} must clear the dirty flag"
+            );
+        }
+    }
+
+    #[test]
+    fn background_spawn_with_null_exit_keeps_dirty_and_hook_failures() {
+        let settings = staged();
+        let mut rolling = crate::state::RollingState::default();
+        rolling.workflow.dirty_since_last_verification = true;
+        rolling.hook_fail_repeats = 2;
+        note_post(
+            &mut rolling.workflow,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "nix develop --command cargo test --locked",
+                mutated: false,
+                exit_code: None,
+                output_tail: "started background job bash-1",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            rolling.workflow.dirty_since_last_verification,
+            "a background verifier spawn must not clear dirty"
+        );
+        assert_eq!(
+            rolling.hook_fail_repeats, 2,
+            "the post-execute path must not touch steer failure repeats"
+        );
+
+        rolling.workflow.dirty_since_last_verification = false;
+        note_post(
+            &mut rolling.workflow,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "rm -rf target",
+                mutated: true,
+                exit_code: None,
+                output_tail: "started background job bash-2",
+                raw_stop: false,
+            },
+        );
+        assert!(
+            rolling.workflow.dirty_since_last_verification,
+            "a mutating background command must mark the tree dirty"
+        );
+        assert_eq!(rolling.hook_fail_repeats, 2);
     }
 
     #[test]
