@@ -1059,11 +1059,30 @@ fn env_split_arg(arg: &str) -> Option<EnvSplitArg<'_>> {
     None
 }
 
+/// Re-create the argv boundary `tokenize` removed. Trailing `env -S` operands
+/// are already-parsed arguments, not split-string text, so quoting each one
+/// keeps `sh -c` scripts (`env -S "sh -c" 'rm -rf ~/'`) and other
+/// space-containing operands intact when the payload is scanned again.
+fn single_quote(token: &str) -> String {
+    let mut quoted = String::with_capacity(token.len() + 2);
+    quoted.push('\'');
+    for ch in token.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// The reconstructed command behind `env -S` / `env --split-string`, if
 /// present. The split string is a command line of its own, so unwrapping
 /// `env` would hide the real command from every scanner; callers inspect this
 /// payload instead. Trailing tokens after the split-string argument belong to
-/// that command too (`env -S cat ~/.ssh/id_rsa`), so they are recombined.
+/// that command too (`env -S cat ~/.ssh/id_rsa`), so they are recombined and
+/// single-quoted: the split-string value is shell text, the operands are not.
 fn env_split_string_command(tokens: &[String]) -> Option<String> {
     let unwrapped = unwrap_command_tokens(tokens);
     let head = unwrapped.first().map(|token| command_base(token))?;
@@ -1079,14 +1098,14 @@ fn env_split_string_command(tokens: &[String]) -> Option<String> {
             Some(EnvSplitArg::Attached(value)) => {
                 let mut parts = Vec::with_capacity(unwrapped.len() - i);
                 parts.push(value.to_string());
-                parts.extend(unwrapped[i + 1..].iter().cloned());
+                parts.extend(unwrapped[i + 1..].iter().map(|token| single_quote(token)));
                 return Some(parts.join(" "));
             }
             Some(EnvSplitArg::Separate) => {
                 let value = unwrapped.get(i + 1)?;
                 let mut parts = Vec::with_capacity(unwrapped.len() - i - 1);
                 parts.push(value.clone());
-                parts.extend(unwrapped[i + 2..].iter().cloned());
+                parts.extend(unwrapped[i + 2..].iter().map(|token| single_quote(token)));
                 return Some(parts.join(" "));
             }
             None => {}
@@ -1460,16 +1479,86 @@ pub(crate) fn command_base(token: &str) -> &str {
     token.rsplit(['/', '\\']).next().unwrap_or(token)
 }
 
+/// A command that verifies the tree: a test, lint, or check run. Matching is
+/// token-aware, so merely quoting a verifier (`echo 'cargo test'`) is not
+/// mistaken for running one.
 pub fn is_verifier(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    const NEEDLES: &[&str] = &[
-        "cargo test",
-        "cargo clippy",
-        "cargo check",
-        "nix flake check",
-        "scripts/check-local.sh",
-    ];
-    NEEDLES.iter().any(|needle| lower.contains(needle))
+    segments(command)
+        .iter()
+        .any(|segment| verifier_tokens(&tokenize(segment)))
+}
+
+fn verifier_tokens(tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return false;
+    }
+    // `env -S "cargo test"` is a verifier once the split string is parsed.
+    // Requiring one segment keeps a chained payload
+    // (`env -S "cargo test && rm -f x"`) out of the pure-verifier path.
+    if let Some(payload) = env_split_string_command(tokens) {
+        let payload_segments = segments(&payload);
+        return payload_segments.len() == 1 && verifier_tokens(&tokenize(payload_segments[0]));
+    }
+    let unwrapped = unwrap_command_tokens(tokens);
+    let Some(head) = unwrapped.first().map(|token| command_base(token)) else {
+        return false;
+    };
+    match head {
+        "cargo" => cargo_verifier(unwrapped),
+        "nix" => nix_verifier(unwrapped),
+        "check-local.sh" => true,
+        _ => false,
+    }
+}
+
+/// The cargo subcommand is the first token that is not an option or a
+/// `+toolchain`. Options taking a separate value are skipped with that value,
+/// or `cargo --color always test` would look like the `always` subcommand.
+fn cargo_verifier(tokens: &[String]) -> bool {
+    let mut i = 1;
+    while let Some(token) = tokens.get(i) {
+        if token.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            token.as_str(),
+            "--color" | "--config" | "-C" | "--explain" | "-Z"
+        ) {
+            i += 2;
+            continue;
+        }
+        if token.starts_with("--color=")
+            || token.starts_with("--config=")
+            || token.starts_with("--explain=")
+            || (token.starts_with("-C") && token.len() > 2)
+            || (token.starts_with("-Z") && token.len() > 2)
+        {
+            i += 1;
+            continue;
+        }
+        if token.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(token.as_str(), "test" | "clippy" | "check");
+    }
+    false
+}
+
+/// `nix flake check`, or a verifier wrapped by `nix develop --command`.
+/// `nix develop` on its own opens a shell and verifies nothing.
+fn nix_verifier(tokens: &[String]) -> bool {
+    match tokens.get(1).map(String::as_str) {
+        Some("flake") => tokens.get(2).map(String::as_str) == Some("check"),
+        Some("develop") => {
+            let Some(command) = tokens.iter().position(|token| token == "--command") else {
+                return false;
+            };
+            verifier_tokens(&tokens[command + 1..])
+        }
+        _ => false,
+    }
 }
 
 /// Build, test, lint, or check commands recorded in the post-edit ledger.
@@ -1690,6 +1779,35 @@ mod tests {
     }
 
     #[test]
+    fn verifier_matching_is_token_aware() {
+        // A command that only mentions a verifier is not a verifier.
+        assert!(!is_verifier("echo 'cargo test'"));
+        assert!(!is_verifier("grep 'cargo test' README.md"));
+        assert!(!is_verifier("sed -i 's/a/cargo test/' src/lib.rs"));
+        assert!(!is_verifier("sh -c 'cargo test && rm -f src/tmp.rs'"));
+        assert!(!is_verifier("cargo test-helper"));
+        assert!(!is_verifier("cargo run -- test"));
+
+        // Leading assignments and wrappers are unwrapped first.
+        assert!(is_verifier("FOO=1 cargo test"));
+        assert!(is_verifier("sudo cargo clippy"));
+        assert!(is_verifier("cargo +nightly test"));
+        assert!(is_verifier("cargo --color always check"));
+        assert!(is_verifier("./scripts/check-local.sh"));
+        assert!(is_verifier("nix develop --command cargo test --locked"));
+        assert!(is_verifier(
+            "nix develop .#dev --command scripts/check-local.sh"
+        ));
+        assert!(!is_verifier("nix develop --command cargo run -- test"));
+        assert!(!is_verifier("nix develop"));
+
+        // A split string is shell text: one verifier is accepted, a chain is
+        // not, so `env -S "cargo test && rm ..."` cannot clear the dirty flag.
+        assert!(is_verifier("env -S 'cargo test'"));
+        assert!(!is_verifier("env -S 'cargo test && rm -f src/tmp.rs'"));
+    }
+
+    #[test]
     fn bash_read_names_the_builtin_tool() {
         let class = classify_shell(
             "sed -n '1,40p' src/lib.rs",
@@ -1812,6 +1930,14 @@ mod tests {
         assert!(hard(r#"env -S "git push" --force"#));
         assert!(hard(r#"env -S "nixos-rebuild" switch"#));
         assert!(!hard("env -S cat README.md"));
+
+        // A quoted trailing operand stays one argument when the payload is
+        // scanned again, so `sh -c` receives the whole script.
+        assert!(hard(r#"env -S "sh -c" 'echo $OPENROUTER_API_KEY'"#));
+        assert!(hard(r#"env -S "sh -c" 'rm -rf ~/'"#));
+        assert!(hard(r#"env -S "sh -c" 'git push --force'"#));
+        assert!(hard(r#"env -S"sh -c" 'rm -rf ~/'"#));
+        assert!(!hard(r#"env -S "sh -c" 'echo ok'"#));
 
         // Attached and bundled short forms.
         assert!(hard(r#"env -S"sh -c 'rm -rf /'" ignored"#));

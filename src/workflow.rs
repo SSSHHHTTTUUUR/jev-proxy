@@ -1890,6 +1890,57 @@ mod tests {
             "a verifier chained with a write must stay dirty"
         );
 
+        // A command that merely mentions a verifier is not a pure verifier; it
+        // must not clear the dirty flag even when it exits 0.
+        for command in [
+            "echo 'cargo test'",
+            "grep 'cargo test' README.md",
+            "sed -i 's/a/cargo test/' src/lib.rs",
+            "sh -c 'cargo test && rm -f src/tmp.rs'",
+        ] {
+            state.dirty_since_last_verification = true;
+            note_post(
+                &mut state,
+                &settings,
+                PostNote {
+                    tool: "bash",
+                    command,
+                    mutated: false,
+                    exit_code: Some(0),
+                    output_tail: "",
+                    raw_stop: false,
+                },
+            );
+            assert!(
+                state.dirty_since_last_verification,
+                "{command} must not clear the dirty flag"
+            );
+        }
+
+        // The mutating variants still mark a clean state dirty.
+        for command in [
+            "sed -i 's/a/cargo test/' src/lib.rs",
+            "sh -c 'cargo test && rm -f src/tmp.rs'",
+        ] {
+            state.dirty_since_last_verification = false;
+            note_post(
+                &mut state,
+                &settings,
+                PostNote {
+                    tool: "bash",
+                    command,
+                    mutated: false,
+                    exit_code: Some(0),
+                    output_tail: "",
+                    raw_stop: false,
+                },
+            );
+            assert!(
+                state.dirty_since_last_verification,
+                "{command} must mark the state dirty"
+            );
+        }
+
         state.dirty_since_last_verification = true;
         note_post(
             &mut state,
