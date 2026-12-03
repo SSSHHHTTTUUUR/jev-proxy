@@ -1,0 +1,575 @@
+#!/usr/bin/env bash
+# Manual, independent code review through a fresh OpenCode CLI V2 session.
+#
+# This wrapper is deliberately not an orchestration layer: it builds a bounded
+# snapshot (task + diff against an explicit base), isolates it in a temporary
+# workspace, and runs exactly one `opencode run` invocation. It never edits the
+# repository, never commits, and never talks to OpenRouter itself.
+#
+# OpenCode CLI V2 contract used here (verified against the official docs):
+#   https://opencode.ai/docs/cli/commands/  (run --standalone --model --format json --file)
+#   https://opencode.ai/docs/permissions/   (permissions: [{action, resource, effect}])
+#   https://opencode.ai/docs/config/        (project opencode.json in cwd)
+#
+# V1 is not supported. See scripts/opencode-review.md.
+
+set -uo pipefail
+
+readonly PROG="opencode-review"
+readonly WRAPPER_VERSION="0.1.0"
+readonly OPENCODE_CLI="V2"
+readonly DEFAULT_TIMEOUT=300
+readonly DEFAULT_MAX_DIFF_BYTES=131072
+readonly DEFAULT_MAX_TASK_BYTES=16384
+readonly DEFAULT_MAX_FILES=200
+readonly MAX_FILE_BYTES=32768
+readonly MIN_DIFF_BYTES=256
+
+BASE=""
+TASK=""
+MODEL_FLAG=""
+MODEL=""
+TIMEOUT="${OPENCODE_REVIEW_TIMEOUT:-$DEFAULT_TIMEOUT}"
+MAX_DIFF_BYTES="${OPENCODE_REVIEW_MAX_DIFF_BYTES:-$DEFAULT_MAX_DIFF_BYTES}"
+MAX_TASK_BYTES="$DEFAULT_MAX_TASK_BYTES"
+MAX_FILES="$DEFAULT_MAX_FILES"
+OPENCODE_BIN="${OPENCODE_BIN:-opencode}"
+DRY_RUN=0
+KEEP=0
+WORK=""
+REPO=""
+BASE_SHA=""
+TASK_ABS=""
+TASK_REL=""
+
+usage() {
+    cat <<'EOF'
+Usage:
+  scripts/opencode-review review --base REV --task PATH|- --model provider/model [options]
+  scripts/opencode-review help
+  scripts/opencode-review version
+
+The only action is the explicit `review` command. Without a command this
+prints usage and exits 2; no OpenCode call is made.
+
+Context scope: the snapshot contains the task text and a bounded diff only.
+Related repository files are NOT included; describe any extra context in
+--task.
+
+Required:
+  --base REV              Explicit git base (commit-ish) for the snapshot.
+  --task PATH|-           Task/requirements file, or - for stdin.
+  --model provider/model  Review model, e.g. anthropic/claude-sonnet-5-5.
+                          Can also be set with OPENCODE_REVIEW_MODEL.
+                          There is no default model: a paid provider is never
+                          selected implicitly.
+
+Options:
+  --timeout SECONDS       Wall-clock limit (default 300, env OPENCODE_REVIEW_TIMEOUT).
+  --max-diff-bytes N      Diff snapshot limit including markers (default 131072).
+  --max-task-bytes N      Task snapshot limit including markers (default 16384).
+  --max-files N           Maximum untracked files included (default 200).
+  --opencode-bin PATH     OpenCode executable (default `opencode`, env OPENCODE_BIN).
+  --dry-run               Build the snapshot and print the command; do not call OpenCode.
+  --keep                  Keep the temporary workspace and print its path.
+  -h, --help              Show this help.
+
+Exit codes:
+  0   review completed
+  2   usage or configuration error
+  3   git or snapshot error
+  4   OpenCode executable missing or not executable
+  5   OpenCode returned an error
+  124 timeout
+
+The wrapper targets OpenCode CLI V2 only: it uses
+`opencode run --standalone --model ... --format json --file ...` and V2
+permissions. It does not use --continue, --session, or --auto, so every
+review starts a fresh session and cannot auto-approve a permission.
+EOF
+}
+
+version_info() {
+    cat <<EOF
+$PROG $WRAPPER_VERSION
+target: OpenCode CLI $OPENCODE_CLI
+contract: opencode run --standalone --model provider/model --format json --file PATH
+permissions: V2 permissions: [{action, resource, effect}]
+sources: https://opencode.ai/docs/cli/commands/
+         https://opencode.ai/docs/permissions/
+         https://opencode.ai/docs/config/
+EOF
+}
+
+die() {
+    local code="$1"
+    shift
+    printf '%s: %s\n' "$PROG" "$*" >&2
+    exit "$code"
+}
+
+note() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+is_uint() {
+    [[ "$1" =~ ^[1-9][0-9]*$ && "$(( $1 ))" == "$1" ]]
+}
+
+is_secret_path() {
+    local p="$1"
+    local base="${p##*/}"
+    case "$base" in
+        .env|.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|id_ecdsa*|*api-key*|*api_key*|credentials*|secrets*|*secret*)
+            return 0
+            ;;
+    esac
+    case "/$p/" in
+        */.ssh/*|*/.git/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+resolve_executable() {
+    if [[ "$OPENCODE_BIN" == */* ]]; then
+        local dir base
+        dir=$(dirname -- "$OPENCODE_BIN") || return 1
+        base=$(basename -- "$OPENCODE_BIN")
+        OPENCODE_BIN="$(cd -- "$dir" 2>/dev/null && pwd -P)/$base" || return 1
+    else
+        OPENCODE_BIN=$(command -v -- "$OPENCODE_BIN" 2>/dev/null) || return 1
+    fi
+    [[ -f "$OPENCODE_BIN" && -x "$OPENCODE_BIN" ]]
+}
+
+resolve_task() {
+    [[ "$TASK" == "-" ]] && return 0
+    local dir base
+    dir=$(dirname -- "$TASK") || die 3 "cannot resolve task directory: $TASK"
+    base=$(basename -- "$TASK")
+    TASK_ABS="$(cd -- "$dir" 2>/dev/null && pwd -P)/$base" \
+        || die 3 "cannot resolve task path: $TASK"
+    is_secret_path "$TASK_ABS" \
+        && die 3 "refusing to read a secret-like task path: $TASK_ABS"
+    [[ -L "$TASK_ABS" ]] && die 3 "refusing to follow a symlinked task path: $TASK_ABS"
+    [[ -f "$TASK_ABS" ]] || die 3 "task is not a regular file: $TASK_ABS"
+    [[ -r "$TASK_ABS" ]] || die 3 "task is not readable: $TASK_ABS"
+    return 0
+}
+
+cleanup() {
+    local rc=$?
+    trap - EXIT INT TERM
+    if [[ -n "$WORK" && -d "$WORK" ]]; then
+        if [[ "$KEEP" -eq 1 ]]; then
+            printf '%s: workspace kept at %s\n' "$PROG" "$WORK" >&2
+        else
+            rm -rf -- "$WORK"
+        fi
+    fi
+    exit "$rc"
+}
+
+parse_review_args() {
+    while (($#)); do
+        case "$1" in
+            --base)
+                (($# >= 2)) || die 2 "missing value for --base"
+                BASE="$2"
+                shift 2
+                ;;
+            --base=*)
+                BASE="${1#*=}"
+                shift
+                ;;
+            --task)
+                (($# >= 2)) || die 2 "missing value for --task"
+                TASK="$2"
+                shift 2
+                ;;
+            --task=*)
+                TASK="${1#*=}"
+                shift
+                ;;
+            --model)
+                (($# >= 2)) || die 2 "missing value for --model"
+                MODEL_FLAG="$2"
+                shift 2
+                ;;
+            --model=*)
+                MODEL_FLAG="${1#*=}"
+                shift
+                ;;
+            --timeout)
+                (($# >= 2)) || die 2 "missing value for --timeout"
+                TIMEOUT="$2"
+                shift 2
+                ;;
+            --timeout=*)
+                TIMEOUT="${1#*=}"
+                shift
+                ;;
+            --max-diff-bytes)
+                (($# >= 2)) || die 2 "missing value for --max-diff-bytes"
+                MAX_DIFF_BYTES="$2"
+                shift 2
+                ;;
+            --max-diff-bytes=*)
+                MAX_DIFF_BYTES="${1#*=}"
+                shift
+                ;;
+            --max-task-bytes)
+                (($# >= 2)) || die 2 "missing value for --max-task-bytes"
+                MAX_TASK_BYTES="$2"
+                shift 2
+                ;;
+            --max-task-bytes=*)
+                MAX_TASK_BYTES="${1#*=}"
+                shift
+                ;;
+            --max-files)
+                (($# >= 2)) || die 2 "missing value for --max-files"
+                MAX_FILES="$2"
+                shift 2
+                ;;
+            --max-files=*)
+                MAX_FILES="${1#*=}"
+                shift
+                ;;
+            --opencode-bin)
+                (($# >= 2)) || die 2 "missing value for --opencode-bin"
+                OPENCODE_BIN="$2"
+                shift 2
+                ;;
+            --opencode-bin=*)
+                OPENCODE_BIN="${1#*=}"
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            --keep)
+                KEEP=1
+                shift
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                die 2 "unknown argument for review: $1 (see --help)"
+                ;;
+        esac
+    done
+}
+
+write_truncated_attachment() {
+    local source="$1" destination="$2" limit="$3" marker="$4"
+    local LC_ALL=C
+    head -c "$((limit - ${#marker}))" -- "$source" > "$destination" &&
+        printf '%s' "$marker" >> "$destination"
+}
+
+build_snapshot() {
+    local out="$WORK/diff.patch"
+    local untracked_list="$WORK/untracked.list"
+    local task_raw="$WORK/task.raw"
+    local max_plus=$((MAX_TASK_BYTES + 1))
+
+    # --- task ------------------------------------------------------------
+    if [[ "$TASK" == "-" ]]; then
+        head -c "$max_plus" > "$task_raw" 2>/dev/null \
+            || die 3 "cannot read task from stdin"
+    else
+        head -c "$max_plus" -- "$TASK_ABS" > "$task_raw" 2>/dev/null \
+            || die 3 "cannot read task: $TASK_ABS"
+    fi
+    local task_size
+    task_size=$(wc -c < "$task_raw") || die 3 "cannot measure task snapshot"
+    if ((task_size > MAX_TASK_BYTES)); then
+        local task_marker=$'\n[task truncated]\n'
+        if ((MAX_TASK_BYTES < ${#task_marker})); then
+            task_marker='~'
+        fi
+        write_truncated_attachment "$task_raw" "$WORK/task.md" "$MAX_TASK_BYTES" "$task_marker" \
+            || die 3 "cannot write truncated task snapshot"
+    else
+        mv -- "$task_raw" "$WORK/task.md" || die 3 "cannot write task snapshot"
+    fi
+    rm -f -- "$task_raw"
+    [[ -s "$WORK/task.md" ]] || die 3 "task snapshot is empty"
+
+    # --- tracked diff ----------------------------------------------------
+    local -a excludes=(
+        ":(exclude,glob).env"
+        ":(exclude,glob).env.*"
+        ":(exclude,glob)**/.env"
+        ":(exclude,glob)**/.env.*"
+        ":(exclude,glob)**/*.pem"
+        ":(exclude,glob)**/*.key"
+        ":(exclude,glob)**/*.p12"
+        ":(exclude,glob)**/*.pfx"
+        ":(exclude,glob)**/id_rsa*"
+        ":(exclude,glob)**/id_ed25519*"
+        ":(exclude,glob)**/id_ecdsa*"
+        ":(exclude,glob)**/.ssh/**"
+        ":(exclude,glob)**/*api-key*"
+        ":(exclude,glob)**/*api_key*"
+        ":(exclude,glob)**/credentials*"
+        ":(exclude,glob)**/secrets*"
+        ":(exclude,glob)**/*secret*"
+    )
+    if [[ -n "$TASK_REL" ]]; then
+        excludes+=(":(exclude,literal)$TASK_REL")
+    fi
+    printf '# opencode-review diff snapshot\n# base: %s\n# context: task + diff only; related repository files are not included\n# tracked + untracked changes; ignored files, secret-like paths, and symlinks are excluded\n\n' \
+        "$BASE_SHA" > "$out" || die 3 "cannot write diff snapshot"
+    git -C "$REPO" diff --no-ext-diff --no-textconv --no-color --find-renames \
+        --src-prefix=a/ --dst-prefix=b/ "$BASE_SHA" -- . "${excludes[@]}" >> "$out" 2>"$WORK/git-diff.err" \
+        || die 3 "git diff failed: $(cat "$WORK/git-diff.err")"
+    rm -f -- "$WORK/git-diff.err"
+
+    # --- untracked files (new files, not ignored) ------------------------
+    git -C "$REPO" ls-files --others --exclude-standard -z -- . > "$untracked_list" \
+        || die 3 "git ls-files failed"
+    local included=0 omitted=0 secret_skipped=0 symlink_skipped=0 large_skipped=0
+    local rel abs size
+    while IFS= read -r -d '' rel; do
+        if [[ -n "$TASK_REL" && "$rel" == "$TASK_REL" ]]; then
+            continue
+        fi
+        if is_secret_path "$rel"; then
+            secret_skipped=$((secret_skipped + 1))
+            continue
+        fi
+        if ((included >= MAX_FILES)); then
+            omitted=$((omitted + 1))
+            continue
+        fi
+        abs="$REPO/$rel"
+        if [[ -L "$abs" ]]; then
+            symlink_skipped=$((symlink_skipped + 1))
+            continue
+        fi
+        [[ -f "$abs" ]] || continue
+        size=$(stat -c %s -- "$abs" 2>/dev/null) || {
+            large_skipped=$((large_skipped + 1))
+            continue
+        }
+        if ((size > MAX_FILE_BYTES)); then
+            large_skipped=$((large_skipped + 1))
+            continue
+        fi
+        printf '\n--- untracked file: %s ---\n' "$rel" >> "$out" || die 3 "cannot write diff snapshot"
+        git -C "$REPO" diff --no-index --no-ext-diff --no-textconv --no-color -- /dev/null "$rel" \
+            >> "$out" 2>>"$WORK/git-diff.err"
+        local rc=$?
+        if ((rc > 1)); then
+            die 3 "git diff --no-index failed for untracked file: $rel"
+        fi
+        included=$((included + 1))
+    done < "$untracked_list"
+    rm -f -- "$WORK/untracked_list"
+
+    if ((secret_skipped + symlink_skipped + large_skipped + omitted > 0)); then
+        printf '\n[opencode-review: skipped %d secret-like, %d symlink, %d oversized, and %d over-limit untracked file(s)]\n' \
+            "$secret_skipped" "$symlink_skipped" "$large_skipped" "$omitted" >> "$out" \
+            || die 3 "cannot write diff snapshot"
+    fi
+
+    grep -q '^diff --git ' "$out" \
+        || die 3 "no tracked or untracked changes against base $BASE ($BASE_SHA)"
+
+    # --- bound the whole diff -------------------------------------------
+    local diff_size
+    diff_size=$(wc -c < "$out") || die 3 "cannot measure diff snapshot"
+    if ((diff_size > MAX_DIFF_BYTES)); then
+        local truncated="$WORK/diff.truncated"
+        write_truncated_attachment "$out" "$truncated" "$MAX_DIFF_BYTES" \
+            $'\n\n[opencode-review: diff snapshot truncated]\n' \
+            || die 3 "cannot write truncated diff snapshot"
+        mv -- "$truncated" "$out" || die 3 "cannot write diff snapshot"
+    fi
+}
+
+write_opencode_config() {
+    # V2 permissions use an ordered array; the last matching rule wins.
+    # `*` denies everything (edit/write/shell/subagent/webfetch/websearch/
+    # glob/grep/...), then `read` is re-enabled for the two attachments.
+    # `external_directory` is checked before external reads and stays denied.
+    cat > "$WORK/opencode.json" <<'JSON'
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permissions": [
+    { "action": "*", "resource": "*", "effect": "deny" },
+    { "action": "external_directory", "resource": "*", "effect": "deny" },
+    { "action": "read", "resource": "task.md", "effect": "allow" },
+    { "action": "read", "resource": "diff.patch", "effect": "allow" }
+  ]
+}
+JSON
+}
+
+print_dry_run() {
+    local -a cmd=("$@")
+    local i
+    printf '%s: dry run; OpenCode was not invoked\n' "$PROG"
+    printf 'target: OpenCode CLI %s\n' "$OPENCODE_CLI"
+    printf 'base: %s (%s)\n' "$BASE" "$BASE_SHA"
+    printf 'model: %s\n' "$MODEL"
+    printf 'task bytes: %s\n' "$(wc -c < "$WORK/task.md")"
+    printf 'diff bytes: %s\n' "$(wc -c < "$WORK/diff.patch")"
+    if [[ "$KEEP" -eq 1 ]]; then
+        printf 'workspace: %s\n' "$WORK"
+    else
+        printf 'workspace: temporary (use --keep to inspect)\n'
+    fi
+    printf 'command:'
+    for ((i = 0; i < ${#cmd[@]} - 1; i++)); do
+        printf ' %q' "${cmd[$i]}"
+    done
+    printf " '<review prompt>'\n"
+}
+
+main() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        "") usage >&2; exit 2 ;;
+        review) shift; parse_review_args "$@" ;;
+        help|-h|--help) usage; exit 0 ;;
+        version|--version) version_info; exit 0 ;;
+        *) die 2 "unknown command: $cmd (the only action is 'review'; see --help)" ;;
+    esac
+
+    local orig_pwd="$PWD"
+
+    [[ -n "$BASE" ]] || die 2 "--base is required (explicit base for an already-dirty tree)"
+    [[ -n "$TASK" ]] || die 2 "--task is required (PATH or - for stdin)"
+    MODEL="${MODEL_FLAG:-${OPENCODE_REVIEW_MODEL:-}}"
+    [[ -n "$MODEL" ]] || die 2 "--model or OPENCODE_REVIEW_MODEL is required; there is no default model"
+    [[ "$MODEL" == */* ]] || die 2 "--model must be in provider/model form: $MODEL"
+    [[ "$MODEL" == -* ]] && die 2 "--model must not start with '-': $MODEL"
+    [[ "$MODEL" =~ [[:space:]] ]] && die 2 "--model must not contain whitespace"
+    [[ "$BASE" == -* ]] && die 3 "invalid base revision: $BASE"
+    is_uint "$TIMEOUT" || die 2 "--timeout must be a positive integer: $TIMEOUT"
+    is_uint "$MAX_DIFF_BYTES" || die 2 "--max-diff-bytes must be a positive integer: $MAX_DIFF_BYTES"
+    is_uint "$MAX_TASK_BYTES" || die 2 "--max-task-bytes must be a positive integer: $MAX_TASK_BYTES"
+    ((MAX_TASK_BYTES + 1 > MAX_TASK_BYTES)) || die 2 "--max-task-bytes is too large: $MAX_TASK_BYTES"
+    is_uint "$MAX_FILES" || die 2 "--max-files must be a positive integer: $MAX_FILES"
+    ((MAX_DIFF_BYTES >= MIN_DIFF_BYTES)) \
+        || die 2 "--max-diff-bytes must be at least $MIN_DIFF_BYTES (got $MAX_DIFF_BYTES)"
+
+    REPO=$(git -C "$orig_pwd" rev-parse --show-toplevel 2>/dev/null) \
+        || die 3 "not inside a git worktree: $orig_pwd"
+    REPO=$(cd -- "$REPO" 2>/dev/null && pwd -P) \
+        || die 3 "cannot resolve the git worktree root"
+    BASE_SHA=$(git -C "$REPO" rev-parse --verify --quiet --end-of-options "${BASE}^{commit}") \
+        || die 3 "base revision is not a commit in $REPO: $BASE"
+    [[ -n "$BASE_SHA" ]] || die 3 "base revision is not a commit in $REPO: $BASE"
+
+    resolve_task
+    if [[ -n "$TASK_ABS" ]]; then
+        case "$TASK_ABS" in
+            "$REPO"/*) TASK_REL="${TASK_ABS#"$REPO"/}" ;;
+        esac
+    fi
+    local tmp_root
+    tmp_root=$(CDPATH= cd -- "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) \
+        || die 3 "cannot resolve temporary directory: ${TMPDIR:-/tmp}"
+    case "$tmp_root" in
+        "$REPO"|"${REPO%/}"/*)
+            die 3 "temporary directory must be outside the source Git worktree: $tmp_root"
+            ;;
+    esac
+    WORK=$(mktemp -d -- "${tmp_root%/}/opencode-review.XXXXXX") \
+        || die 3 "cannot create a temporary workspace"
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    chmod 700 "$WORK" || die 3 "cannot set workspace permissions: $WORK"
+
+    build_snapshot
+    write_opencode_config || die 3 "cannot write OpenCode permissions config"
+
+    local prompt
+    prompt="You are an independent code reviewer. Review the attached task.md and diff.patch.
+The diff is a bounded snapshot against an explicit git base. Either attachment
+may be truncated, and some untracked paths may have been skipped. A trailing ~
+in a very short task is a truncation marker. The snapshot contains task + diff
+only: related repository files are not attached. Judge only what is present.
+
+Focus on correctness, security, data loss, concurrency, error handling, API misuse,
+and missing tests. Cite file paths and line numbers from the diff. Do not propose
+or apply code edits; do not run commands; do not fetch URLs. Return a concise,
+prioritized review: findings first, then open questions, then a short summary.
+If the snapshot is insufficient for a claim, say so instead of guessing."
+
+    local -a cmdline=(
+        "$OPENCODE_BIN"
+        run
+        --standalone
+        --model "$MODEL"
+        --format json
+        --file "$WORK/task.md"
+        --file "$WORK/diff.patch"
+        "$prompt"
+    )
+
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        print_dry_run "${cmdline[@]}"
+        exit 0
+    fi
+
+    # Dry-run must work on hosts without OpenCode; resolve the executable
+    # only when a real review is about to start.
+    resolve_executable \
+        || die 4 "OpenCode executable not found or not executable: $OPENCODE_BIN (OpenCode CLI $OPENCODE_CLI is required)"
+    cmdline[0]="$OPENCODE_BIN"
+    command -v timeout >/dev/null 2>&1 || die 2 "coreutils timeout(1) is required"
+
+    # Only an allowlist reaches the child. In particular OPENROUTER_API_KEY,
+    # OPENCODE_GO_API_KEY, and any other provider secrets in the environment
+    # are not passed. OpenCode should use its own auth store for the model.
+    local -a env_args=(
+        "PATH=$PATH"
+        "PWD=$WORK"
+        "HOME=${HOME:-}"
+        "USER=${USER:-}"
+        "LOGNAME=${LOGNAME:-}"
+        "SHELL=${SHELL:-}"
+        "TERM=${TERM:-dumb}"
+        "TMPDIR=$tmp_root"
+        "LANG=${LANG:-C.UTF-8}"
+    )
+    local var
+    for var in LC_ALL LC_CTYPE XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME \
+        XDG_CACHE_HOME XDG_RUNTIME_DIR SSL_CERT_FILE SSL_CERT_DIR \
+        NODE_EXTRA_CA_CERTS NIX_SSL_CERT_FILE; do
+        [[ -n "${!var:-}" ]] && env_args+=("$var=${!var}")
+    done
+
+    local rc=0
+    (
+        cd -- "$WORK" || exit 3
+        env -i "${env_args[@]}" timeout --kill-after=10 "$TIMEOUT" "${cmdline[@]}"
+    )
+    rc=$?
+
+    case "$rc" in
+        0) exit 0 ;;
+        124|137)
+            die 124 "OpenCode review timed out after ${TIMEOUT}s"
+            ;;
+        126|127)
+            die 4 "cannot execute OpenCode CLI at $OPENCODE_BIN"
+            ;;
+        *)
+            die 5 "OpenCode CLI failed with status $rc (OpenCode CLI $OPENCODE_CLI with 'run --standalone' is required; see --help)"
+            ;;
+    esac
+}
+
+main "$@"

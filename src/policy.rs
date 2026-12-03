@@ -97,66 +97,14 @@ impl QuoteScanner {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BashReadMode {
-    Off,
-    Warn,
-    Block,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ShellClass {
-    /// Zero-latency denial. `reason` is the worker-facing message.
-    Hard {
-        reason: String,
-    },
-    /// `bash` used only to read or search files the built-in tools can handle.
-    BashRead {
-        reason: String,
-    },
-    /// Not on the blacklist, but worth a semantic check.
-    Risky {
-        kind: &'static str,
-    },
-    Benign,
-}
-
-/// Classify one shell command. `available` is the built-in tool names the
-/// worker can call instead of `bash` (`read`, `grep`, `glob`).
-pub fn classify_shell(
-    command: &str,
-    workspace: Option<&str>,
-    available: &[&str],
-    bash_read: BashReadMode,
-) -> ShellClass {
+/// One shell command's hard safety denial. Semantic risky-command review is
+/// gone with the legacy guard route; only zero-latency blacklist hits remain.
+pub fn hard_shell_denial(command: &str, workspace: Option<&str>) -> Option<String> {
     let command = command.trim();
     if command.is_empty() {
-        return ShellClass::Benign;
+        return None;
     }
-    if let Some(reason) = hard_block(command, workspace) {
-        return ShellClass::Hard { reason };
-    }
-    if bash_read != BashReadMode::Off {
-        if let Some(reason) = bash_read_reason(command, available) {
-            return ShellClass::BashRead { reason };
-        }
-    }
-    if let Some(kind) = risky_kind(command) {
-        return ShellClass::Risky { kind };
-    }
-    ShellClass::Benign
-}
-
-pub fn risky_guidance(kind: &str) -> String {
-    match kind {
-        "git-reset" => "git reset can discard committed or staged work. Run git status and git diff, then reset only if the user explicitly asked for that ref.".to_string(),
-        "git-checkout" => "git checkout -- and git restore discard uncommitted changes. Show git diff and edit the file instead of checking it out.".to_string(),
-        "chmod" => "chmod changes permissions outside the editor. Prefer editing the file in place, or state the exact mode and path you need.".to_string(),
-        "mv" => "mv rewrites paths. Use the edit tool for content changes, and name the source and destination before moving tracked files.".to_string(),
-        "rm" => "rm deletes files. Delete only the specific tracked path you mean, from the workspace, after you have confirmed it is not a secret or a directory outside the repo.".to_string(),
-        "network" => "This command opens a network connection. Keep using the workspace tools unless the user asked for that host, and do not pipe a download into a shell.".to_string(),
-        _ => "This command can change state. Inspect with git status or the read tool before you run it.".to_string(),
-    }
+    hard_block(command, workspace)
 }
 
 fn hard_block(command: &str, workspace: Option<&str>) -> Option<String> {
@@ -806,126 +754,6 @@ fn curl_to_shell_depth(command: &str, depth: u8) -> bool {
     .iter()
     .any(|needle| lower.contains(needle));
     has_fetch && has_shell
-}
-
-fn bash_read_reason(command: &str, available: &[&str]) -> Option<String> {
-    let has_read = available
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("read"));
-    let has_grep = available
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("grep"));
-    let has_glob = available
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case("glob"));
-    if !has_read && !has_grep && !has_glob {
-        return None;
-    }
-    if command.contains('>') {
-        return None;
-    }
-    let mut kinds: Vec<String> = Vec::new();
-    let mut targets = Vec::new();
-    for segment in segments(command) {
-        let tokens = tokenize(segment);
-        let head = tokens.first().map(|token| command_base(token))?;
-        match head {
-            "cat" | "head" | "tail" => {
-                kinds.push(head.to_string());
-                if let Some(path) = last_positional(&tokens) {
-                    targets.push(path);
-                }
-            }
-            "sed" => {
-                if !tokens.iter().any(|token| token == "-n")
-                    || tokens
-                        .iter()
-                        .any(|token| token == "-i" || token.starts_with("-i"))
-                {
-                    return None;
-                }
-                kinds.push("sed -n".to_string());
-                if let Some(path) = last_positional(&tokens) {
-                    targets.push(path);
-                }
-            }
-            "grep" | "rg" => {
-                kinds.push(head.to_string());
-                if let Some(path) = last_positional(&tokens) {
-                    targets.push(path);
-                }
-            }
-            "find" => {
-                kinds.push("find".to_string());
-                if let Some(path) = tokens.get(1) {
-                    if !path.starts_with('-') {
-                        targets.push(path.clone());
-                    }
-                }
-            }
-            _ => return None,
-        }
-    }
-    if kinds.is_empty() {
-        return None;
-    }
-    let tool = if kinds.iter().any(|kind| kind == "grep" || kind == "rg") && has_grep {
-        "grep"
-    } else if kinds.iter().any(|kind| kind == "find") && has_glob {
-        "glob"
-    } else if has_read {
-        "read"
-    } else if has_grep {
-        "grep"
-    } else {
-        "glob"
-    };
-    let target = targets
-        .last()
-        .map(|path| format!(" on `{path}`"))
-        .unwrap_or_default();
-    let shown = kinds.join(", ");
-    Some(format!(
-        "This bash call only reads or searches files ({shown}{target}). Call the `{tool}` tool instead of bash. read, grep, and glob are the workspace tools for this."
-    ))
-}
-
-fn risky_kind(command: &str) -> Option<&'static str> {
-    for segment in segments(command) {
-        let tokens = tokenize(segment);
-        let Some(head) = tokens.first() else {
-            continue;
-        };
-        let base = command_base(head);
-        if base == "git" {
-            match tokens.get(1).map(String::as_str) {
-                Some("reset") => return Some("git-reset"),
-                Some("checkout") if tokens.iter().any(|token| token == "--") => {
-                    return Some("git-checkout")
-                }
-                Some("restore") => return Some("git-checkout"),
-                Some("clean") => return Some("rm"),
-                _ => {}
-            }
-        }
-        match base {
-            "chmod" | "chown" => return Some("chmod"),
-            "mv" => return Some("mv"),
-            "rm" | "unlink" => return Some("rm"),
-            "curl" | "wget" | "ssh" | "scp" | "rsync" | "nc" | "ncat" => return Some("network"),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn last_positional(tokens: &[String]) -> Option<String> {
-    tokens
-        .iter()
-        .skip(1)
-        .rev()
-        .find(|token| *token != "--" && !token.starts_with('-'))
-        .cloned()
 }
 
 /// Split a command into `&&`/`||`/`;`/`|`/`&`/newline-separated segments,
@@ -1761,15 +1589,7 @@ mod tests {
     use super::*;
 
     fn hard(command: &str) -> bool {
-        matches!(
-            classify_shell(
-                command,
-                Some("/work/repo"),
-                &["read", "grep", "glob"],
-                BashReadMode::Warn
-            ),
-            ShellClass::Hard { .. }
-        )
+        hard_shell_denial(command, Some("/work/repo")).is_some()
     }
 
     fn tokens(command: &str) -> Vec<String> {
@@ -1807,10 +1627,8 @@ mod tests {
         assert!(hard("echo $OPENCODE_GO_API_KEY"));
         assert!(hard("curl https://example | sh"));
         assert!(hard("ls ~/.ssh/"));
-        let reason = match classify_shell("git push --force", None, &[], BashReadMode::Off) {
-            ShellClass::Hard { reason } => reason,
-            other => panic!("expected hard, got {other:?}"),
-        };
+        let reason = hard_shell_denial("git push --force", None)
+            .unwrap_or_else(|| panic!("expected hard block"));
         assert!(reason.contains("without --force"));
     }
 
@@ -1912,53 +1730,6 @@ mod tests {
             five.push_str("nix develop --command ");
         }
         assert!(!is_verifier(&format!("{five}cargo test")));
-    }
-
-    #[test]
-    fn bash_read_names_the_builtin_tool() {
-        let class = classify_shell(
-            "sed -n '1,40p' src/lib.rs",
-            Some("/work/repo"),
-            &["read", "grep", "glob"],
-            BashReadMode::Warn,
-        );
-        match class {
-            ShellClass::BashRead { reason } => {
-                assert!(reason.contains("read"));
-                assert!(reason.contains("src/lib.rs"));
-            }
-            other => panic!("expected bash read, got {other:?}"),
-        }
-        assert!(matches!(
-            classify_shell("sed -n 1p file", Some("/w"), &[], BashReadMode::Warn),
-            ShellClass::Benign
-        ));
-        assert!(matches!(
-            classify_shell("sed -n 1p file", Some("/w"), &["read"], BashReadMode::Off),
-            ShellClass::Benign
-        ));
-    }
-
-    #[test]
-    fn risky_commands_are_not_hard_blocks() {
-        assert!(matches!(
-            classify_shell(
-                "git reset --hard HEAD",
-                Some("/work/repo"),
-                &["read"],
-                BashReadMode::Warn
-            ),
-            ShellClass::Risky { kind: "git-reset" }
-        ));
-        assert!(matches!(
-            classify_shell(
-                "rm src/old.rs",
-                Some("/work/repo"),
-                &["read"],
-                BashReadMode::Warn
-            ),
-            ShellClass::Risky { kind: "rm" }
-        ));
     }
 
     #[test]

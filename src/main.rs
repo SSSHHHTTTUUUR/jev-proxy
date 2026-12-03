@@ -32,9 +32,6 @@ async fn run(cli: jev_proxy::Cli) -> anyhow::Result<()> {
     let file = load_or_create(&config_path)?;
     let worker_key = std::env::var("OPENCODE_GO_API_KEY").unwrap_or_default();
     let router_key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
-    if worker_key.trim().is_empty() || router_key.trim().is_empty() {
-        anyhow::bail!("OPENCODE_GO_API_KEY and OPENROUTER_API_KEY must both be set and non-empty");
-    }
     let settings = Settings::from_file(file, &cli, worker_key, router_key)?;
     let app = ProxyApp::new(settings.clone())?;
     // Fail closed before accepting clients. A dead sing-box must not become

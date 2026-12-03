@@ -27,6 +27,23 @@ mod tests {
     use super::map_upstream;
 
     #[test]
+    fn v1_prefix_is_not_doubled() {
+        let origin = "https://opencode.ai/inference/go";
+        assert_eq!(
+            map_upstream(origin, "/v1/chat/completions"),
+            "https://opencode.ai/inference/go/v1/chat/completions"
+        );
+        assert_eq!(
+            map_upstream(origin, "/v1/responses"),
+            "https://opencode.ai/inference/go/v1/responses"
+        );
+        assert_eq!(
+            map_upstream("https://opencode.ai/inference/go/", "/v1/messages"),
+            "https://opencode.ai/inference/go/v1/messages"
+        );
+    }
+
+    #[test]
     fn openai_and_anthropic_paths_share_one_origin() {
         let origin = "https://opencode.ai/inference/go";
         assert_eq!(

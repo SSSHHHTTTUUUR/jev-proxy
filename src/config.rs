@@ -69,36 +69,6 @@ pub enum TuiField {
     Content,
 }
 
-/// What to do when `bash` is used only to read or search files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BashRead {
-    Off,
-    #[default]
-    Warn,
-    Block,
-}
-
-impl std::fmt::Display for BashRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Off => "off",
-            Self::Warn => "warn",
-            Self::Block => "block",
-        })
-    }
-}
-
-/// How a semantic guard behaves when Jev times out or returns an error.
-/// Hard blocks do not use this.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GuardFallback {
-    #[default]
-    FailOpen,
-    FailClosed,
-}
-
 /// What to do when a worker request is not on the pinned checkpoint.
 /// An empty `expected_worker_model` disables the check in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
@@ -141,11 +111,25 @@ impl std::fmt::Display for ModelPin {
     }
 }
 
-impl std::fmt::Display for GuardFallback {
+/// Which backend serves the Jev Decisions API.
+///
+/// `opencode-go` uses the System One path on the worker
+/// origin and authenticates with `OPENCODE_GO_API_KEY`. `openrouter` keeps
+/// the legacy alpha Decisions URL and `OPENROUTER_API_KEY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum DecisionsRoute {
+    #[default]
+    #[serde(rename = "opencode-go", alias = "opencode_go")]
+    OpencodeGo,
+    #[serde(rename = "openrouter", alias = "open-router")]
+    OpenRouter,
+}
+
+impl std::fmt::Display for DecisionsRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::FailOpen => "fail_open",
-            Self::FailClosed => "fail_closed",
+            Self::OpencodeGo => "opencode-go",
+            Self::OpenRouter => "openrouter",
         })
     }
 }
@@ -161,10 +145,19 @@ pub struct FileConfig {
     pub upstream_proxy: String,
     #[serde(default = "default_origin")]
     pub worker_origin: String,
-    #[serde(default = "default_decisions")]
-    pub decisions_url: String,
-    #[serde(default = "default_model")]
-    pub model: String,
+    /// Legacy OpenRouter Decisions endpoint. When it is written explicitly
+    /// without `decisions_route`, the config is treated as the legacy
+    /// OpenRouter route so an old model ID never goes to OpenCode Go.
+    #[serde(default)]
+    pub decisions_url: Option<String>,
+    /// Absent means: infer the legacy OpenRouter route when the file pins
+    /// `decisions_url` or a `typesafe/...` model; otherwise OpenCode Go.
+    #[serde(default)]
+    pub decisions_route: Option<DecisionsRoute>,
+    /// Pinned Jev model. Absent means the route default: `jev-1.14` on
+    /// OpenCode Go, `typesafe/jev-1.14` on OpenRouter.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default = "default_cap")]
     pub state_cap_bytes: usize,
     #[serde(default = "default_loop")]
@@ -187,22 +180,12 @@ pub struct FileConfig {
     pub tui_notice: TuiNotice,
     #[serde(default = "default_tui_field")]
     pub tui_field: TuiField,
-    /// `bash` used only for cat/sed/head/tail/grep/rg/find.
-    #[serde(default = "default_bash_read")]
-    pub pre_exec_bash_read: BashRead,
-    /// Semantic `/jev/guard` when the judge times out. Hard blocks ignore this.
-    #[serde(default)]
-    pub guard_fallback: GuardFallback,
-    /// Budget for one semantic guard or `jev_check` call. The Cordis plugin
-    /// waits at most 2500ms, so this stays under that.
-    #[serde(default = "default_guard_timeout_ms")]
-    pub guard_timeout_ms: u64,
-    /// Register the `jev_check` tool. The proxy still serves `/jev/check`
-    /// when this is false; the plugin hides the tool.
-    #[serde(default = "default_enable_jev_tool")]
-    pub enable_jev_tool: bool,
     #[serde(default = "default_openrouter_origin")]
     pub openrouter_origin: String,
+    /// Retry a failed Jev/review request on OpenRouter. Explicit opt-in:
+    /// a configured OpenRouter key alone never triggers a fallback.
+    #[serde(default = "default_openrouter_fallback")]
+    pub openrouter_fallback: bool,
     /// Substring the worker model id must contain, e.g. `deepseek-v4.1-flash`.
     /// A `:latest` alias fails even when the substring is present. Empty
     /// skips the pin check so older files keep working.
@@ -223,8 +206,8 @@ pub struct FileConfig {
     pub consecutive_stop_escalate: u32,
     /// Per-turn background judging. Off by default: worker chat/SSE requests
     /// stream through without a Jev call on every turn. Deterministic checks
-    /// (loop_repeat, policy hits, the model-pin warning, and the local
-    /// completion gate) stay on. The discrete `jev_*` tools call Jev on
+    /// (loop_repeat, policy hits, and the model-pin warning) stay on, and a
+    /// final stop is never rewritten. The discrete `jev_*` tools call Jev on
     /// demand instead.
     #[serde(default = "default_per_turn_judge")]
     pub per_turn_judge: bool,
@@ -239,6 +222,19 @@ pub struct FileConfig {
     /// steps without one. 0 disables the nudge.
     #[serde(default = "default_course_check_interval_turns")]
     pub course_check_interval_turns: u32,
+    // Older templates wrote these keys for the removed standalone guard.
+    #[doc(hidden)]
+    #[serde(default, rename = "pre_exec_bash_read")]
+    pub _legacy_pre_exec_bash_read: Option<String>,
+    #[doc(hidden)]
+    #[serde(default, rename = "guard_fallback")]
+    pub _legacy_guard_fallback: Option<String>,
+    #[doc(hidden)]
+    #[serde(default, rename = "guard_timeout_ms")]
+    pub _legacy_guard_timeout_ms: Option<u64>,
+    #[doc(hidden)]
+    #[serde(default, rename = "enable_jev_tool")]
+    pub _legacy_enable_jev_tool: Option<bool>,
 }
 
 fn default_listen() -> String {
@@ -253,7 +249,10 @@ fn default_origin() -> String {
 fn default_decisions() -> String {
     "https://openrouter.ai/api/alpha/decisions".to_string()
 }
-fn default_model() -> String {
+fn default_go_model() -> String {
+    "jev-1.14".to_string()
+}
+fn default_openrouter_model() -> String {
     "typesafe/jev-1.14".to_string()
 }
 fn default_cap() -> usize {
@@ -286,17 +285,11 @@ fn default_tui_notice() -> TuiNotice {
 fn default_tui_field() -> TuiField {
     TuiField::Auto
 }
-fn default_bash_read() -> BashRead {
-    BashRead::Warn
-}
-fn default_guard_timeout_ms() -> u64 {
-    2000
-}
-fn default_enable_jev_tool() -> bool {
-    true
-}
 fn default_openrouter_origin() -> String {
     "https://openrouter.ai/api".to_string()
+}
+fn default_openrouter_fallback() -> bool {
+    false
 }
 fn default_require_plan() -> bool {
     true
@@ -324,8 +317,9 @@ impl Default for FileConfig {
             listen: default_listen(),
             upstream_proxy: default_proxy(),
             worker_origin: default_origin(),
-            decisions_url: default_decisions(),
-            model: default_model(),
+            decisions_url: None,
+            decisions_route: None,
+            model: None,
             state_cap_bytes: default_cap(),
             loop_repeat: default_loop(),
             judge_timeout_secs: default_timeout(),
@@ -336,11 +330,8 @@ impl Default for FileConfig {
             read_only_streak_turns: default_read_only_streak_turns(),
             tui_notice: default_tui_notice(),
             tui_field: default_tui_field(),
-            pre_exec_bash_read: default_bash_read(),
-            guard_fallback: GuardFallback::FailOpen,
-            guard_timeout_ms: default_guard_timeout_ms(),
-            enable_jev_tool: default_enable_jev_tool(),
             openrouter_origin: default_openrouter_origin(),
+            openrouter_fallback: default_openrouter_fallback(),
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
             verdicts_path: None,
@@ -351,6 +342,10 @@ impl Default for FileConfig {
             enable_consult_tool: default_enable_consult_tool(),
             enable_doc_tools: default_enable_doc_tools(),
             course_check_interval_turns: default_course_check_interval_turns(),
+            _legacy_pre_exec_bash_read: None,
+            _legacy_guard_fallback: None,
+            _legacy_guard_timeout_ms: None,
+            _legacy_enable_jev_tool: None,
         }
     }
 }
@@ -419,9 +414,10 @@ jev-proxy [--listen 127.0.0.1:0] [--upstream-proxy http://127.0.0.1:1080]
           [--control-token-file PATH]
 
 Mode is shadow, advisory, or enforce in the config file. API keys are
-OPENCODE_GO_API_KEY and OPENROUTER_API_KEY in the environment. When a
-control token file is supplied, POST /jev/control requires the matching
-x-jev-control-token header.
+OPENCODE_GO_API_KEY (always, for worker traffic) and OPENROUTER_API_KEY
+(only for the legacy openrouter route, openrouter_fallback, or slash model
+ids). When a control token file is supplied, POST /jev/control requires the
+matching x-jev-control-token header.
 ";
 
 #[derive(Debug, Clone)]
@@ -431,6 +427,9 @@ pub struct Settings {
     pub upstream_proxy: String,
     pub worker_origin: String,
     pub decisions_url: String,
+    pub decisions_route: DecisionsRoute,
+    pub decisions_key: String,
+    pub openrouter_fallback: bool,
     pub model: String,
     pub state_cap_bytes: usize,
     pub loop_repeat: u32,
@@ -442,10 +441,6 @@ pub struct Settings {
     pub read_only_streak_turns: u32,
     pub tui_notice: TuiNotice,
     pub tui_field: TuiField,
-    pub pre_exec_bash_read: BashRead,
-    pub guard_fallback: GuardFallback,
-    pub guard_timeout: Duration,
-    pub enable_jev_tool: bool,
     pub openrouter_origin: String,
     pub expected_worker_model: String,
     pub enforce_pinned_model: ModelPin,
@@ -495,18 +490,57 @@ impl Settings {
         if file.read_only_streak_turns == 0 {
             anyhow::bail!("read_only_streak_turns must be at least 1");
         }
-        if file.guard_timeout_ms == 0 || file.guard_timeout_ms > 10_000 {
-            anyhow::bail!("guard_timeout_ms must be between 1 and 10000");
-        }
-        if file.worker_origin.trim().is_empty() || file.decisions_url.trim().is_empty() {
-            anyhow::bail!("worker_origin and decisions_url must be set");
+        if file.worker_origin.trim().is_empty() {
+            anyhow::bail!("worker_origin must be set");
         }
         if file.openrouter_origin.trim().is_empty() {
             anyhow::bail!("openrouter_origin must be set");
         }
-        if file.model.contains("latest") {
+        let legacy_decisions_url = file.decisions_url.clone().unwrap_or_else(default_decisions);
+        // Backward compatibility: an old file that explicitly pinned the
+        // legacy URL or a `typesafe/...` model predates `decisions_route`.
+        // Sending that model ID to OpenCode Go would break it, so infer the
+        // legacy OpenRouter route unless the user selected a route explicitly.
+        let inferred_legacy_model = file
+            .model
+            .as_deref()
+            .is_some_and(|model| model.starts_with("typesafe/"));
+        let decisions_route = file.decisions_route.unwrap_or_else(|| {
+            if file.decisions_url.is_some() || inferred_legacy_model {
+                DecisionsRoute::OpenRouter
+            } else {
+                DecisionsRoute::OpencodeGo
+            }
+        });
+        let model = file.model.clone().unwrap_or_else(|| match decisions_route {
+            DecisionsRoute::OpencodeGo => default_go_model(),
+            DecisionsRoute::OpenRouter => default_openrouter_model(),
+        });
+        if model.contains("latest") {
             anyhow::bail!("model ids must be pinned checkpoints, not a :latest alias");
         }
+        // The Go worker origin always needs its key to forward worker traffic.
+        if worker_key.trim().is_empty() {
+            anyhow::bail!("OPENCODE_GO_API_KEY must be set and non-empty");
+        }
+        // OpenRouter is optional unless it serves Decisions or the explicit
+        // review/feedback fallback. A configured key alone never turns the
+        // fallback on.
+        let openrouter_needed =
+            decisions_route == DecisionsRoute::OpenRouter || file.openrouter_fallback;
+        if openrouter_needed && router_key.trim().is_empty() {
+            anyhow::bail!(
+                "OPENROUTER_API_KEY must be set and non-empty when decisions_route = \"openrouter\" or openrouter_fallback = true"
+            );
+        }
+        if decisions_route == DecisionsRoute::OpenRouter && legacy_decisions_url.trim().is_empty() {
+            anyhow::bail!("decisions_url must be set for the OpenRouter route");
+        }
+        let go_decisions_url = go_decisions_url(&file.worker_origin)?;
+        let (decisions_url, decisions_key) = match decisions_route {
+            DecisionsRoute::OpencodeGo => (go_decisions_url, worker_key.clone()),
+            DecisionsRoute::OpenRouter => (legacy_decisions_url.clone(), router_key.clone()),
+        };
         if file.consecutive_stop_escalate == 0 {
             anyhow::bail!("consecutive_stop_escalate must be at least 1");
         }
@@ -531,8 +565,11 @@ impl Settings {
             listen: listen_addr,
             upstream_proxy,
             worker_origin: file.worker_origin,
-            decisions_url: file.decisions_url,
-            model: file.model,
+            decisions_url,
+            decisions_route,
+            decisions_key,
+            openrouter_fallback: file.openrouter_fallback,
+            model,
             state_cap_bytes: file.state_cap_bytes,
             loop_repeat: file.loop_repeat,
             judge_timeout: Duration::from_secs(file.judge_timeout_secs),
@@ -543,10 +580,6 @@ impl Settings {
             read_only_streak_turns: file.read_only_streak_turns,
             tui_notice: file.tui_notice,
             tui_field: file.tui_field,
-            pre_exec_bash_read: file.pre_exec_bash_read,
-            guard_fallback: file.guard_fallback,
-            guard_timeout: Duration::from_millis(file.guard_timeout_ms),
-            enable_jev_tool: file.enable_jev_tool,
             openrouter_origin: file.openrouter_origin,
             expected_worker_model: file.expected_worker_model,
             enforce_pinned_model: file.enforce_pinned_model,
@@ -573,6 +606,9 @@ impl Settings {
             upstream_proxy: upstream_proxy.to_string(),
             worker_origin: worker_origin.to_string(),
             decisions_url: "http://127.0.0.1:9/unused".to_string(),
+            decisions_route: DecisionsRoute::OpencodeGo,
+            decisions_key: "test-worker-key".to_string(),
+            openrouter_fallback: false,
             model: "typesafe/jev-1.14".to_string(),
             state_cap_bytes: 32 * 1024,
             loop_repeat: 3,
@@ -584,10 +620,6 @@ impl Settings {
             read_only_streak_turns: 15,
             tui_notice: TuiNotice::Stop,
             tui_field: TuiField::Auto,
-            pre_exec_bash_read: BashRead::Warn,
-            guard_fallback: GuardFallback::FailOpen,
-            guard_timeout: Duration::from_millis(2000),
-            enable_jev_tool: true,
             openrouter_origin: "http://127.0.0.1:9".to_string(),
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
@@ -683,6 +715,18 @@ pub fn parse_loopback(listen: &str) -> anyhow::Result<SocketAddr> {
     Ok(addr)
 }
 
+/// System One Decisions path on OpenCode Go. Only the
+/// scheme and authority of `worker_origin` are reused, so a trailing slash or
+/// an unrelated base path cannot produce `//` or a duplicated `/inference/go`.
+fn go_decisions_url(worker_origin: &str) -> anyhow::Result<String> {
+    let mut url = reqwest::Url::parse(worker_origin)
+        .with_context(|| format!("worker_origin is not a valid URL: {worker_origin}"))?;
+    url.set_path("/inference/go/systemone/v1/systemone");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
 fn check_proxy(proxy: &str) -> anyhow::Result<()> {
     let url = reqwest::Url::parse(proxy)
         .with_context(|| format!("upstream proxy URL is not valid: {proxy}"))?;
@@ -720,6 +764,34 @@ mod tests {
             "router".into(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn legacy_template_keys_load_through_load_or_create_and_settings() {
+        let dir = std::env::temp_dir().join(format!("jev-proxy-legacy-cfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("jev.toml");
+        fs::write(
+            &path,
+            r#"
+mode = "shadow"
+decisions_url = "https://openrouter.ai/api/alpha/decisions"
+model = "typesafe/jev-1.14"
+pre_exec_bash_read = "warn"
+guard_fallback = "fail_open"
+guard_timeout_ms = 2000
+enable_jev_tool = true
+"#,
+        )
+        .unwrap();
+        let file = load_or_create(&path).unwrap();
+        let settings =
+            Settings::from_file(file, &test_cli(), "worker".into(), "router".into()).unwrap();
+        assert_eq!(settings.mode, Mode::Shadow);
+        assert_eq!(settings.decisions_route, DecisionsRoute::OpenRouter);
+        assert_eq!(settings.model, "typesafe/jev-1.14");
+        assert_eq!(settings.decisions_key, "router");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -784,13 +856,13 @@ mod tests {
         assert_eq!(cfg.read_only_streak_turns, 15);
         assert_eq!(cfg.tui_notice, TuiNotice::Stop);
         assert_eq!(cfg.tui_field, TuiField::Auto);
-        assert_eq!(cfg.pre_exec_bash_read, BashRead::Warn);
-        assert_eq!(cfg.guard_fallback, GuardFallback::FailOpen);
-        assert_eq!(cfg.guard_timeout_ms, 2000);
-        assert!(cfg.enable_jev_tool);
         assert!(cfg.expected_worker_model.is_empty());
         assert_eq!(cfg.enforce_pinned_model, ModelPin::Warn);
         assert_eq!(cfg.openrouter_origin, "https://openrouter.ai/api");
+        assert_eq!(cfg.decisions_route, None);
+        assert_eq!(cfg.decisions_url, None);
+        assert!(!cfg.openrouter_fallback);
+        assert!(cfg.model.is_none());
     }
 
     #[test]
@@ -860,7 +932,7 @@ mod tests {
     #[test]
     fn latest_aliases_are_rejected() {
         let latest = FileConfig {
-            model: "deepseek-v4.1-flash:latest".into(),
+            model: Some("deepseek-v4.1-flash:latest".into()),
             ..FileConfig::default()
         };
         let err = Settings::from_file(
@@ -887,9 +959,170 @@ mod tests {
         let path = dir.join("jev.toml");
         let cfg = load_or_create(&path).unwrap();
         assert_eq!(cfg.mode, Mode::Shadow);
-        assert_eq!(cfg.model, "typesafe/jev-1.14");
+        assert!(cfg.model.is_none());
+        assert_eq!(cfg.decisions_route, Some(DecisionsRoute::OpencodeGo));
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn test_cli() -> Cli {
+        Cli {
+            listen: None,
+            upstream_proxy: None,
+            config: None,
+            port_file: None,
+            control_token_file: None,
+        }
+    }
+
+    #[test]
+    fn decisions_route_defaults_to_go_and_rejects_unknown_values() {
+        let default: FileConfig = toml::from_str("mode = \"shadow\"").unwrap();
+        assert_eq!(default.decisions_route, None);
+        let legacy: FileConfig = toml::from_str("decisions_route = \"openrouter\"").unwrap();
+        assert_eq!(legacy.decisions_route, Some(DecisionsRoute::OpenRouter));
+        let alias: FileConfig = toml::from_str("decisions_route = \"open-router\"").unwrap();
+        assert_eq!(alias.decisions_route, Some(DecisionsRoute::OpenRouter));
+        let go: FileConfig = toml::from_str("decisions_route = \"opencode-go\"").unwrap();
+        assert_eq!(go.decisions_route, Some(DecisionsRoute::OpencodeGo));
+        assert!(toml::from_str::<FileConfig>("decisions_route = \"go\"").is_err());
+    }
+
+    #[test]
+    fn old_configs_with_a_legacy_url_or_model_keep_the_openrouter_route() {
+        // A pre-switch file explicitly pinned the legacy Decisions URL and
+        // model. Those IDs do not exist on OpenCode Go, so the route is
+        // inferred as legacy even though the user never wrote decisions_route.
+        let old = FileConfig {
+            decisions_url: Some("https://openrouter.ai/api/alpha/decisions".into()),
+            model: Some("typesafe/jev-1.14".into()),
+            ..FileConfig::default()
+        };
+        let settings =
+            Settings::from_file(old, &test_cli(), "go-key".into(), "router-key".into()).unwrap();
+        assert_eq!(settings.decisions_route, DecisionsRoute::OpenRouter);
+        assert_eq!(settings.model, "typesafe/jev-1.14");
+        assert_eq!(settings.decisions_key, "router-key");
+        assert_eq!(
+            settings.decisions_url,
+            "https://openrouter.ai/api/alpha/decisions"
+        );
+
+        let model_only = FileConfig {
+            model: Some("typesafe/jev-1.14".into()),
+            ..FileConfig::default()
+        };
+        let settings = Settings::from_file(
+            model_only,
+            &test_cli(),
+            "go-key".into(),
+            "router-key".into(),
+        )
+        .unwrap();
+        assert_eq!(settings.decisions_route, DecisionsRoute::OpenRouter);
+
+        // An explicit route wins over the compatibility inference.
+        let explicit_go = FileConfig {
+            decisions_route: Some(DecisionsRoute::OpencodeGo),
+            model: Some("typesafe/jev-1.14".into()),
+            ..FileConfig::default()
+        };
+        let settings =
+            Settings::from_file(explicit_go, &test_cli(), "go-key".into(), String::new()).unwrap();
+        assert_eq!(settings.decisions_route, DecisionsRoute::OpencodeGo);
+        assert_eq!(settings.decisions_key, "go-key");
+    }
+
+    #[test]
+    fn route_defaults_and_override_pick_the_pinned_model() {
+        let go = Settings::from_file(
+            FileConfig::default(),
+            &test_cli(),
+            "go-key".into(),
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(go.model, "jev-1.14");
+        assert_eq!(go.decisions_key, "go-key");
+        assert_eq!(
+            go.decisions_url,
+            "https://opencode.ai/inference/go/systemone/v1/systemone"
+        );
+
+        let router = FileConfig {
+            decisions_route: Some(DecisionsRoute::OpenRouter),
+            ..FileConfig::default()
+        };
+        let router =
+            Settings::from_file(router, &test_cli(), "go-key".into(), "router".into()).unwrap();
+        assert_eq!(router.model, "typesafe/jev-1.14");
+        assert_eq!(router.decisions_key, "router");
+        assert_eq!(
+            router.decisions_url,
+            "https://openrouter.ai/api/alpha/decisions"
+        );
+
+        let overridden = FileConfig {
+            model: Some("custom/jev-pinned".into()),
+            ..FileConfig::default()
+        };
+        let overridden =
+            Settings::from_file(overridden, &test_cli(), "go-key".into(), String::new()).unwrap();
+        assert_eq!(overridden.model, "custom/jev-pinned");
+    }
+
+    #[test]
+    fn openrouter_key_is_required_only_for_its_route_or_fallback() {
+        // Go route without fallback: the OpenRouter key is not required.
+        Settings::from_file(
+            FileConfig::default(),
+            &test_cli(),
+            "go-key".into(),
+            String::new(),
+        )
+        .unwrap();
+
+        let fallback = FileConfig {
+            openrouter_fallback: true,
+            ..FileConfig::default()
+        };
+        let err =
+            Settings::from_file(fallback, &test_cli(), "go-key".into(), String::new()).unwrap_err();
+        assert!(err.to_string().contains("OPENROUTER_API_KEY"), "{err}");
+
+        let legacy = FileConfig {
+            decisions_route: Some(DecisionsRoute::OpenRouter),
+            ..FileConfig::default()
+        };
+        let err =
+            Settings::from_file(legacy, &test_cli(), "go-key".into(), String::new()).unwrap_err();
+        assert!(err.to_string().contains("OPENROUTER_API_KEY"), "{err}");
+
+        let err = Settings::from_file(
+            FileConfig::default(),
+            &test_cli(),
+            String::new(),
+            "router".into(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("OPENCODE_GO_API_KEY"), "{err}");
+    }
+
+    #[test]
+    fn go_decisions_url_reuses_the_origin_without_double_slashes() {
+        assert_eq!(
+            go_decisions_url("https://opencode.ai/inference/go").unwrap(),
+            "https://opencode.ai/inference/go/systemone/v1/systemone"
+        );
+        assert_eq!(
+            go_decisions_url("https://opencode.ai/inference/go/").unwrap(),
+            "https://opencode.ai/inference/go/systemone/v1/systemone"
+        );
+        assert_eq!(
+            go_decisions_url("http://127.0.0.1:9").unwrap(),
+            "http://127.0.0.1:9/inference/go/systemone/v1/systemone"
+        );
+        assert!(go_decisions_url("not a url").is_err());
     }
 }

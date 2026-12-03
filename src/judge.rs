@@ -273,7 +273,7 @@ pub async fn decide_timeout(
     let request = egress
         .client()
         .post(&settings.decisions_url)
-        .bearer_auth(&settings.router_key)
+        .bearer_auth(&settings.decisions_key)
         .json(&payload);
     let result = tokio::time::timeout(timeout, async {
         let response = request.send().await?;
@@ -289,103 +289,6 @@ pub async fn decide_timeout(
         Ok(Ok(text)) => parse_verdict(&text),
         Ok(Err(err)) => Verdict::unavailable(err.to_string()),
         Err(_) => Verdict::unavailable("the judge request timed out"),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckVerdict {
-    pub verdict: String,
-    pub reason: String,
-}
-
-pub async fn ask_check(
-    egress: &Egress,
-    settings: &Settings,
-    objective: &str,
-    claim: &str,
-    kind: &str,
-    timeout: std::time::Duration,
-) -> CheckVerdict {
-    let payload = json!({
-        "model": settings.model,
-        "state": {
-            "objective": clip(objective, 1500),
-            "kind": kind,
-            "claim": clip(claim, 4000),
-        },
-        "questions": {
-            "verdict": {
-                "type": "choice",
-                "instructions": "Does this claim, plan, or completion checklist hold against the pinned objective and the recent tool outcomes in state? holds means it matches. fails means it contradicts the objective or skips a required check. undecidable means the state is not enough.",
-                "criteria": {
-                    "holds": "The claim is consistent with the objective.",
-                    "fails": "The claim contradicts the objective or reports done without the required work.",
-                    "undecidable": "The state does not support a yes or no."
-                }
-            }
-        }
-    });
-    let request = egress
-        .client()
-        .post(&settings.decisions_url)
-        .bearer_auth(&settings.router_key)
-        .json(&payload);
-    let result = tokio::time::timeout(timeout, async {
-        let response = request.send().await?;
-        let status = response.status();
-        let text = response.text().await?;
-        if !status.is_success() {
-            anyhow::bail!("judge HTTP {status}");
-        }
-        Ok::<String, anyhow::Error>(text)
-    })
-    .await;
-    match result {
-        Ok(Ok(text)) => parse_check(&text),
-        Ok(Err(err)) => CheckVerdict {
-            verdict: "undecidable".to_string(),
-            reason: clip(
-                &format!("judge unavailable: {}", redact(&err.to_string())),
-                300,
-            ),
-        },
-        Err(_) => CheckVerdict {
-            verdict: "undecidable".to_string(),
-            reason: "judge unavailable: the check request timed out".to_string(),
-        },
-    }
-}
-
-pub fn parse_check(body: &str) -> CheckVerdict {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return CheckVerdict {
-            verdict: "undecidable".to_string(),
-            reason: "judge unavailable: the check response was not JSON".to_string(),
-        };
-    };
-    let answers = value.get("answers").and_then(|item| item.as_object());
-    let choice = answers
-        .and_then(|answers| answers.get("verdict"))
-        .and_then(|item| item.get("choice"))
-        .and_then(|item| item.as_str())
-        .or_else(|| {
-            answers
-                .and_then(|answers| answers.get("action"))
-                .and_then(|item| item.get("choice"))
-                .and_then(|item| item.as_str())
-        });
-    let verdict = match choice {
-        Some("holds" | "continue") => "holds",
-        Some("fails" | "stop") => "fails",
-        Some("undecidable" | "advise") => "undecidable",
-        _ => "undecidable",
-    };
-    CheckVerdict {
-        verdict: verdict.to_string(),
-        reason: format!(
-            "Judge verdict on this {claim_kind}: {verdict}.",
-            claim_kind = "check"
-        ),
     }
 }
 
@@ -466,7 +369,7 @@ pub async fn ask_consult(
     let request = egress
         .client()
         .post(&settings.decisions_url)
-        .bearer_auth(&settings.router_key)
+        .bearer_auth(&settings.decisions_key)
         .json(&payload);
     let result = tokio::time::timeout(timeout, async {
         let response = request.send().await?;

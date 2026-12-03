@@ -495,7 +495,6 @@ mod tests {
             "jev_consult",
             "jev_text_review",
             "jev_anti_slop",
-            "jev_check",
             "todo_write",
             "ask_user_question",
             "exit_plan_mode",

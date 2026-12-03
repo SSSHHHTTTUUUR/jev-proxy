@@ -1,13 +1,16 @@
 # jev-proxy supervisor config. Do not put API keys in this file.
 # The process reads OPENCODE_GO_API_KEY and OPENROUTER_API_KEY from the
 # environment. dsh-jev loads them from ~/.config/dsh/*-api-key at runtime.
+# OPENCODE_GO_API_KEY is always required for worker traffic (worker_origin is
+# OpenCode Go). OPENROUTER_API_KEY is required only when the Decisions route
+# is "openrouter", when openrouter_fallback = true, or for slash model ids.
 #
 # mode:
 #   shadow   — forward worker traffic unchanged and log verdicts (default)
 #   advisory — append a short supervisor note at the tail of the next turn
-#   enforce  — replace a turn with a synthetic correction only for a
-#              confident premature stop or a locally confirmed loop; drift is
-#              advisory only and never replaces a turn
+#   enforce  — replace the next turn for a local policy hit or an exact loop;
+#              a final stop is never buffered or rewritten, and drift remains
+#              advisory only
 
 mode = "shadow"
 
@@ -21,9 +24,24 @@ upstream_proxy = "http://127.0.0.1:1080"
 # the proxy adds /v1 except when the client path already starts with /v1/.
 worker_origin = "https://opencode.ai/inference/go"
 
-# Jev is called on the Decisions API, not chat completions.
-decisions_url = "https://openrouter.ai/api/alpha/decisions"
-model = "typesafe/jev-1.14"
+# Decisions backend:
+#   opencode-go — official OpenAI-compatible path on worker_origin:
+#                 /inference/go/systemone/v1/systemone, Go key, model jev-1.14
+#   openrouter  — legacy alpha endpoint + OPENROUTER_API_KEY, model
+#                 typesafe/jev-1.14
+# Absent, the route is inferred for old files: an explicit decisions_url or a
+# typesafe/... model keeps the legacy OpenRouter route; otherwise Go is used.
+decisions_route = "opencode-go"
+
+# Optional pinned model override. Defaults are route-specific: jev-1.14 on
+# OpenCode Go and typesafe/jev-1.14 on legacy OpenRouter. A :latest alias is
+# rejected.
+# model = "jev-1.14"
+
+# Legacy OpenRouter Decisions endpoint. Used only when decisions_route =
+# "openrouter". Writing it explicitly without decisions_route also infers the
+# legacy route, so old configs keep working.
+# decisions_url = "https://openrouter.ai/api/alpha/decisions"
 
 # Rolling supervisor state sent to Jev. The worker transcript is not.
 state_cap_bytes = 32768
@@ -72,30 +90,21 @@ tui_notice = "stop"
 #   content   — always delta.content (main chat transcript)
 tui_field = "auto"
 
-# bash used only to read or search files, when read/grep/glob are available:
-#   off    — leave the call alone
-#   warn   — allow it and attach a reminder to use read/grep/glob (default)
-#   block  — reject the bash call before it runs
-pre_exec_bash_read = "warn"
-
-# Semantic /jev/guard when the judge times out or errors. Hard blocks ignore this.
-#   fail_open   — allow the non-blacklisted command (default)
-#   fail_closed — deny it
-guard_fallback = "fail_open"
-
-# Budget for one semantic guard or jev_check call. 1..=10000 milliseconds.
-guard_timeout_ms = 2000
-
-# Register the agent-callable jev_check tool in the dsh-jev plugin.
-enable_jev_tool = true
-
 # Uncomment to override. Default is $XDG_STATE_HOME/jev-proxy/verdicts.jsonl
 # or ~/.local/state/jev-proxy/verdicts.jsonl.
 # verdicts_path = "/home/you/.local/state/jev-proxy/verdicts.jsonl"
 
-# Origin for slash model ids (a pinned OpenRouter worker). No /v1 suffix:
-# the proxy adds it the same way as worker_origin.
+# Origin for slash model ids (a pinned OpenRouter worker). No /v1 suffix: the
+# proxy adds it the same way as worker_origin. Slash ids always go here with
+# OPENROUTER_API_KEY, independent of decisions_route; without that key such a
+# request fails upstream while the proxy still starts.
 openrouter_origin = "https://openrouter.ai/api"
+
+# Explicit OpenRouter fallback for document reviews and unexplained approval
+# rejections (chat completions). Off by default: a configured OpenRouter key
+# alone never retries. Requires OPENROUTER_API_KEY. Decisions calls never
+# fall back, so a Go jev-1.14 request is never sent to OpenRouter.
+openrouter_fallback = false
 
 # Substring the worker model must contain. A :latest alias is rejected even
 # when this substring is present. off | warn | block.
@@ -112,10 +121,11 @@ consecutive_stop_escalate = 3
 # Per-turn background judging is OFF by default. Worker chat/SSE requests
 # stream straight through: no Jev call on every turn, zero added latency,
 # no drift/loop/premature noise. The deterministic checks stay on (exact
-# loop_repeat, policy hits, the expected_worker_model one-shot warning, and
-# the local completion gate), and the discrete jev_* tools call Jev on
-# demand: triage, requirements, plan-review, course-check, consult, and the
-# document tools. Set true to restore the old always-on judge.
+# loop_repeat, policy hits, the expected_worker_model one-shot warning), and
+# the discrete jev_* tools call Jev on demand: triage, requirements,
+# plan-review, course-check, consult, and the document tools. Set true to
+# restore the old always-on judge beside the stream. Even in enforce, a final
+# assistant stop streams through unmodified; there is no completion gate.
 per_turn_judge = false
 
 # Expose jev_consult (typed choice/score/boolean questions to Jev).

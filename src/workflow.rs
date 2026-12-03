@@ -7,24 +7,33 @@ use serde_json::{json, Value};
 
 use crate::config::{Settings, WorkflowMode};
 use crate::egress::{log_upstream_failure, Egress};
-use crate::policy::{self, ShellClass};
+use crate::policy;
 use crate::route::map_upstream;
 
-/// The pinned prompt is held in full up to this many bytes. The old 2000-byte
-/// cap silently dropped constraints before the judge ever saw them.
+/// The endpoint accepts at most this many bytes for a requirements
+/// submission or a plan. The same bound is the storage and judge cap, so the
+/// whole accepted text reaches storage, plan review, and readiness instead of
+/// being silently re-clipped to a smaller size.
+pub const DOCUMENT_MAX_BYTES: usize = 16384;
+/// The pinned prompt is already accepted at this size. The gate reuses the
+/// whole pinned value; it never shrinks it before plan review.
 const PINNED_PROMPT_CAP: usize = 8000;
-/// Per-field Decisions API caps. They replace the single 6000-byte
-/// `submission` string that used to concatenate separate pieces.
-const REQUIREMENTS_STATE_CAP: usize = 8000;
-const PLAN_STATE_CAP: usize = 8000;
-const PLAN_PINNED_CAP: usize = 4000;
-const APPROVED_REQUIREMENTS_CAP: usize = 6000;
+const REQUIREMENTS_STATE_CAP: usize = DOCUMENT_MAX_BYTES;
+const PLAN_STATE_CAP: usize = DOCUMENT_MAX_BYTES;
+const APPROVED_REQUIREMENTS_CAP: usize = DOCUMENT_MAX_BYTES;
+/// The confidence the independent readiness check must report before it may
+/// overturn a bare `no`. A missing or lower confidence is never an approval.
+const READINESS_MIN_CONFIDENCE: f64 = 0.7;
 /// A rejection explanation is worth more than one short sentence. The same
 /// budget covers the remaining document reviews.
 const REVIEW_MAX_TOKENS: u32 = 1024;
 /// Document reviews and unexplained approval rejections both use this id on
 /// the worker origin.
 const REVIEW_MODEL: &str = "deepseek-v4.1-flash";
+/// If the worker origin cannot answer, a configured OpenRouter key retries the
+/// same bounded request on this pinned checkpoint. Without it, the caller
+/// falls back to the structured checklist.
+const REVIEW_FALLBACK_MODEL: &str = "deepseek/deepseek-v4-pro";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -68,6 +77,28 @@ pub struct Workflow {
     /// Monotonic counter bumped on `jev_reaim` and `/jev reset` so in-flight
     /// judge calls cannot overwrite a reset or reaimed workflow state.
     pub epoch: u64,
+    /// Monotonic counter bumped on every applied workflow transition. A
+    /// result computed from an older snapshot is discarded instead of
+    /// overwriting a transition that landed while the judge was in flight.
+    pub generation: u64,
+}
+
+impl Workflow {
+    /// Snapshot token for a result computed against this workflow state.
+    /// Both halves must match before the result may be applied.
+    pub fn result_token(&self) -> (u64, u64) {
+        (self.epoch, self.generation)
+    }
+
+    /// Whether a result computed against `token` still describes the current
+    /// workflow state.
+    pub fn is_current(&self, token: (u64, u64)) -> bool {
+        self.result_token() == token
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 impl Default for Workflow {
@@ -84,6 +115,7 @@ impl Default for Workflow {
             triage: None,
             tool_steps_since_course_check: 0,
             epoch: 0,
+            generation: 0,
         }
     }
 }
@@ -136,10 +168,7 @@ pub fn pre_execute_with_paths(
             reason: String::new(),
         };
     }
-    let reason = format!(
-        "Writes are locked in stage {}. Call jev_triage to classify the task. A trivial task unlocks edits directly; otherwise submit jev_requirements, then jev_plan_review, and wait until both are approved before edit, write, or a mutating shell.",
-        state.stage.as_str()
-    );
+    let reason = write_lock_reason(state);
     if settings.workflow_mode == WorkflowMode::Staged {
         Gate {
             action: "deny",
@@ -166,23 +195,51 @@ fn write_blocked(state: &Workflow, settings: &Settings, tool: &str, command: &st
         && is_mutating(tool, command)
 }
 
+/// A denial names the actual next step for the current stage. Only Idle
+/// sends the worker to triage; Requirements and Plan name their own submit
+/// tool instead of bouncing the session back to classification.
+fn write_lock_reason(state: &Workflow) -> String {
+    match state.stage {
+        Stage::Idle => format!(
+            "Writes are locked in stage {}. Call jev_triage to classify the task. A trivial task unlocks edits directly; otherwise submit jev_requirements, then jev_plan_review, and wait until both are approved before edit, write, or a mutating shell.",
+            state.stage.as_str()
+        ),
+        Stage::Requirements => format!(
+            "Writes are locked in stage {}. Submit jev_requirements with the functional items, constraints, forbidden actions, and verification criteria. Writes unlock only after the plan is approved.",
+            state.stage.as_str()
+        ),
+        Stage::Plan => format!(
+            "Writes are locked in stage {}. Submit jev_plan_review with executable steps for every approved requirement, including verification. Writes unlock when the plan is approved.",
+            state.stage.as_str()
+        ),
+        Stage::Execute => format!(
+            "Writes are locked in stage {} while the write gate is active. Finish the approved plan or check /jev status.",
+            state.stage.as_str()
+        ),
+    }
+}
+
 pub fn note_requirements(state: &mut Workflow, text: &str, approved: bool) {
     if approved {
-        state.approved_requirements = Some(clip(text, 8000));
+        state.approved_requirements = Some(clip_document(text, REQUIREMENTS_STATE_CAP));
         state.stage = Stage::Plan;
+        state.bump_generation();
     } else if state.stage == Stage::Idle {
         state.stage = Stage::Requirements;
+        state.bump_generation();
     }
 }
 
 pub fn note_plan(state: &mut Workflow, text: &str, approved: bool) {
     if approved {
-        state.approved_plan = Some(clip(text, 8000));
+        state.approved_plan = Some(clip_document(text, PLAN_STATE_CAP));
         state.stage = Stage::Execute;
         state.consecutive_stop_signals = 0;
         state.tool_steps_since_course_check = 0;
+        state.bump_generation();
     } else if matches!(state.stage, Stage::Idle | Stage::Requirements) {
         state.stage = Stage::Plan;
+        state.bump_generation();
     }
 }
 
@@ -192,23 +249,26 @@ pub fn note_plan(state: &mut Workflow, text: &str, approved: bool) {
 /// an executing session back.
 pub fn note_triage(state: &mut Workflow, task_summary: &str, classification: &str) {
     if state.pinned_prompt.is_empty() {
-        state.pinned_prompt = clip(task_summary, PINNED_PROMPT_CAP);
+        state.pinned_prompt = pin_goal(task_summary);
     }
     match classification {
         "read_only" => {
             state.triage = Some("read_only".to_string());
+            state.bump_generation();
         }
         "trivial" => {
             state.triage = Some("trivial".to_string());
             if matches!(state.stage, Stage::Idle | Stage::Requirements | Stage::Plan) {
                 state.stage = Stage::Execute;
             }
+            state.bump_generation();
         }
         "staged" => {
             state.triage = Some("staged".to_string());
             if state.stage == Stage::Idle {
                 state.stage = Stage::Requirements;
             }
+            state.bump_generation();
         }
         _ => {}
     }
@@ -224,6 +284,7 @@ pub fn note_course(state: &mut Workflow, aligned: bool) {
     } else {
         state.consecutive_stop_signals = state.consecutive_stop_signals.saturating_add(1);
     }
+    state.bump_generation();
 }
 
 /// A user-directed scope pivot: pin the new goal, drop the stale approvals,
@@ -231,7 +292,7 @@ pub fn note_course(state: &mut Workflow, aligned: bool) {
 /// fighting a plan written for the old goal.
 pub fn note_reaim(state: &mut Workflow, new_goal: &str) {
     state.epoch = state.epoch.wrapping_add(1);
-    state.pinned_prompt = clip(new_goal, PINNED_PROMPT_CAP);
+    state.pinned_prompt = pin_goal(new_goal);
     state.approved_requirements = None;
     state.approved_plan = None;
     state.triage = Some("staged".to_string());
@@ -242,6 +303,7 @@ pub fn note_reaim(state: &mut Workflow, new_goal: &str) {
     } else {
         Stage::Requirements
     };
+    state.bump_generation();
 }
 
 pub struct PostUpdate {
@@ -377,6 +439,20 @@ pub struct ReviewJson {
     pub findings: Vec<Finding>,
 }
 
+#[derive(Debug)]
+pub enum ReviewError {
+    Unavailable(String),
+    InvalidVerdict(String),
+}
+
+impl std::fmt::Display for ReviewError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(detail) | Self::InvalidVerdict(detail) => formatter.write_str(detail),
+        }
+    }
+}
+
 pub fn control(state: &mut Workflow, command: &str) -> &'static str {
     match command {
         "off" => {
@@ -400,75 +476,135 @@ pub fn control(state: &mut Workflow, command: &str) -> &'static str {
     }
 }
 
+/// One wall-clock budget shared by the response headers, the body read, and
+/// any explicit OpenRouter fallback. It deliberately does not wrap the worker
+/// SSE stream: only Jev/review calls use it.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    at: tokio::time::Instant,
+}
+
+impl Deadline {
+    fn new(timeout: std::time::Duration) -> Self {
+        Self {
+            at: tokio::time::Instant::now() + timeout,
+        }
+    }
+
+    fn remaining(&self) -> Result<std::time::Duration, String> {
+        let now = tokio::time::Instant::now();
+        if self.at <= now {
+            Err("timeout".to_string())
+        } else {
+            Ok(self.at - now)
+        }
+    }
+}
+
 /// One Decisions API call. Any transport problem is a short `Err`; callers
-/// decide their own fail-open or fail-safe default.
+/// One Decisions API call on the selected route. Any transport problem is a
+/// short `Err`; callers decide their own fail-open or fail-safe default.
+/// OpenRouter is not tried here: its pinned legacy model would receive the
+/// Go `jev-1.14` payload. OpenRouter fallback stays limited to document and
+/// rejection-feedback completions, where the request model is set per route.
 async fn post_decision(
     egress: &Egress,
     settings: &Settings,
     payload: Value,
 ) -> Result<Value, String> {
-    let request = egress
-        .client()
-        .post(&settings.decisions_url)
-        .bearer_auth(&settings.router_key)
-        .json(&payload);
-    let response = match tokio::time::timeout(settings.judge_timeout, request.send()).await {
-        Ok(Ok(response)) => response,
+    let deadline = Deadline::new(settings.judge_timeout);
+    post_decision_with_deadline(egress, settings, payload, &deadline).await
+}
+
+/// The same Decisions call on a caller-owned deadline, so a follow-up
+/// independent check spends only what remains of one gate budget.
+async fn post_decision_with_deadline(
+    egress: &Egress,
+    settings: &Settings,
+    payload: Value,
+    deadline: &Deadline,
+) -> Result<Value, String> {
+    post_decision_once(
+        egress,
+        &settings.decisions_url,
+        &settings.decisions_key,
+        payload,
+        deadline,
+    )
+    .await
+}
+
+fn review_fallback_enabled(settings: &Settings) -> bool {
+    settings.openrouter_fallback && !settings.router_key.trim().is_empty()
+}
+
+async fn post_decision_once(
+    egress: &Egress,
+    url: &str,
+    key: &str,
+    payload: Value,
+    deadline: &Deadline,
+) -> Result<Value, String> {
+    let model = payload
+        .get("model")
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    let remaining = match deadline.remaining() {
+        Ok(remaining) => remaining,
+        Err(err) => {
+            log_upstream_failure("decisions", &model, url, None, "timeout");
+            return Err(err);
+        }
+    };
+    let request = egress.client().post(url).bearer_auth(key).json(&payload);
+    let (status, text) = match tokio::time::timeout(remaining, async {
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
-            log_upstream_failure(
-                "decisions",
-                &settings.model,
-                &settings.decisions_url,
-                None,
-                &err.to_string(),
-            );
+            log_upstream_failure("decisions", &model, url, None, &err.to_string());
             return Err(clip(&err.to_string(), 160));
         }
         Err(_) => {
-            log_upstream_failure(
-                "decisions",
-                &settings.model,
-                &settings.decisions_url,
-                None,
-                "timeout",
-            );
+            log_upstream_failure("decisions", &model, url, None, "timeout");
             return Err("timeout".into());
         }
     };
-    let status = response.status();
-    let text = match response.text().await {
-        Ok(text) => text,
-        Err(err) => {
-            log_upstream_failure(
-                "decisions",
-                &settings.model,
-                &settings.decisions_url,
-                Some(status.as_u16()),
-                &err.to_string(),
-            );
-            return Err(clip(&err.to_string(), 120));
-        }
-    };
     if !status.is_success() {
-        log_upstream_failure(
-            "decisions",
-            &settings.model,
-            &settings.decisions_url,
-            Some(status.as_u16()),
-            &text,
-        );
+        log_upstream_failure("decisions", &model, url, Some(status.as_u16()), &text);
         return Err(format!("http {}", status.as_u16()));
     }
-    serde_json::from_str(&text).map_err(|err| {
+    let body: Value = serde_json::from_str(&text).map_err(|err| {
         log_upstream_failure(
             "decisions",
-            &settings.model,
-            &settings.decisions_url,
+            &model,
+            url,
             Some(status.as_u16()),
             &format!("parse error: {err}; body: {text}"),
         );
         clip(&err.to_string(), 120)
-    })
+    })?;
+    if body
+        .get("answers")
+        .and_then(|item| item.as_object())
+        .is_none()
+    {
+        log_upstream_failure(
+            "decisions",
+            &model,
+            url,
+            Some(status.as_u16()),
+            &format!("missing answers; body: {text}"),
+        );
+        return Err("missing answers".into());
+    }
+    Ok(body)
 }
 
 /// One parsed Decisions-API answer: the raw choice, any textual reason the
@@ -525,22 +661,32 @@ pub async fn judge_approved(
             "approved": approval_question(kind)
         }
     });
-    let body = post_decision(egress, settings, payload).await?;
+    // One gate budget for the decision and, on a bare `no`, the independent
+    // readiness check. The follow-up spends only what remains, so the gate
+    // never gets a fresh timeout just because the first answer was empty.
+    let deadline = Deadline::new(settings.judge_timeout);
+    let body = post_decision_with_deadline(egress, settings, payload, &deadline).await?;
     let answer = answer_of(&body, "approved");
-    let approved = answer.choice == "yes";
-    let mut feedback = if approved {
-        if answer.reason.is_empty() {
-            "approved".to_string()
-        } else {
-            answer.reason
+    let (approved, mut feedback) = match answer.choice.as_str() {
+        "yes" => {
+            let feedback = if answer.reason.is_empty() {
+                "approved".to_string()
+            } else {
+                answer.reason.clone()
+            };
+            (true, feedback)
         }
-    } else if !answer.reason.is_empty() {
-        answer.reason
-    } else {
-        // A bare `no` explains nothing. Ask the worker model for concrete
-        // bullets; a failed or timed-out call still returns a structured
-        // checklist the worker can act on.
-        rejection_feedback(egress, settings, session, kind, pinned, text).await
+        // A reasoned `no` names the real conflict; add the concrete fix and
+        // the tool to resubmit so the rejection is actionable.
+        "no" if !answer.reason.is_empty() => {
+            (false, rejection_with_next_step(kind, &answer.reason))
+        }
+        "no" => {
+            let payload = readiness_payload(kind, pinned, approved_requirements, text);
+            independent_readiness(egress, settings, session, kind, payload, &deadline).await
+        }
+        // A malformed choice is an unavailable check, not a rejection reason.
+        other => return Err(format!("invalid choice {other:?}")),
     };
     // The noul / confidence travels with the verdict log detail so a
     // rejection can be debugged from the JSONL alone.
@@ -550,75 +696,96 @@ pub async fn judge_approved(
     Ok((approved, feedback))
 }
 
-/// Separate bounded state fields for the two approval questions. A single
-/// concatenated `submission` clipped at 6000 bytes used to drop the plan or
-/// the pinned prompt before Jev saw them.
+fn submit_tool(kind: &str) -> &'static str {
+    if kind == "requirements" {
+        "jev_requirements"
+    } else {
+        "jev_plan_review"
+    }
+}
+
+fn rejection_with_next_step(kind: &str, reason: &str) -> String {
+    format!(
+        "Rejected: {reason}\nRequired fix: close the named requirement or section without weakening any approved item.\nNext: resubmit {}.",
+        submit_tool(kind)
+    )
+}
+
+/// Separate bounded state fields for the two approval questions. The plan
+/// gets the whole accepted goal (the full pinned value), the whole approved
+/// requirements, and the whole submitted plan; no field is re-clipped to a
+/// smaller judge-only cap.
 fn approval_state(kind: &str, pinned: &str, approved_requirements: &str, text: &str) -> Value {
     if kind == "requirements" {
         json!({
             "kind": kind,
-            "pinned_prompt": clip(pinned, PINNED_PROMPT_CAP),
-            "requirements": clip(text, REQUIREMENTS_STATE_CAP),
+            "pinned_prompt": pin_goal(pinned),
+            "requirements": clip_document(text, REQUIREMENTS_STATE_CAP),
         })
     } else {
         json!({
             "kind": kind,
-            "pinned_prompt": clip(pinned, PLAN_PINNED_CAP),
-            "approved_requirements": clip(approved_requirements, APPROVED_REQUIREMENTS_CAP),
-            "plan": clip(text, PLAN_STATE_CAP),
+            "pinned_prompt": pin_goal(pinned),
+            "approved_requirements": clip_document(approved_requirements, APPROVED_REQUIREMENTS_CAP),
+            "plan": clip_document(text, PLAN_STATE_CAP),
         })
     }
 }
 
-/// Approval instructions. Concrete researched details are the point of a
-/// requirements list or an implementation plan, so they must not be treated
-/// as "invented"; a veto is reserved for an actual omission, contradiction,
-/// or bypass of the pinned request.
+/// Approval instructions. The rubric judges only the user's real request.
+/// The staged workflow (triage, submission, approvals, stage transitions) is
+/// enforced by the proxy, not by the submitted document, and execution
+/// artifacts cannot exist before approval, so neither is a gap.
 fn approval_question(kind: &str) -> Value {
     if kind == "requirements" {
         json!({
             "type": "choice",
-            "instructions": "Are these requirements complete against the pinned prompt, including functional items, constraints, and forbidden actions? yes means a worker can plan from them. Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed.",
+            "instructions": "Judge these requirements only against the user's real request: the pinned goal, its functional behaviors, acceptance criteria, constraints, forbidden actions, and how each item will be verified. The staged workflow (triage, requirements submission, approval, stage transitions) is already enforced by the proxy; do not reject because the document does not restate it, and do not require results that can only exist after execution (command output, test logs, commit hashes, final status). Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned request is omitted, contradicted, or bypassed.",
             "criteria": {
-                "yes": "The requirements cover the pinned prompt concretely; researched specifics are expected.",
-                "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed."
+                "yes": "The requirements cover the user's real request concretely; proxy workflow and execution artifacts are out of scope.",
+                "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned request is omitted, contradicted, or bypassed."
             }
         })
     } else {
         json!({
             "type": "choice",
-            "instructions": "This plan is submitted before execution: writes and mutating commands are still locked, so it cannot contain execution output. Does it concretely cover every approved requirement and constraint with executable steps, including the post-execution verification and reporting commands that will run after approval? Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. Missing commit hashes, command output, test logs, or a final clean-status report are not gaps: those artifacts can only exist after this plan is approved and executed. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed.",
+            "instructions": "This plan is submitted before execution: writes and mutating commands are still locked, so it cannot contain execution output. Judge it only against the user's real request and the approved requirements: every functional item, acceptance criterion, constraint, and forbidden action needs a concrete pre-execution step, including the planned post-execution verification and reporting commands. The staged workflow (triage, submission, approval, stage transitions) is already enforced by the proxy; do not reject because the plan does not restate it or because execution results (command output, test logs, commit hashes, a clean final status) that can only exist after execution do not exist yet. Concrete researched details, file paths, repository conventions, verification checks, and explicit assumptions are expected and are not inventions. no only when a requested behavior, acceptance criterion, or explicit constraint from the pinned request is omitted, contradicted, or bypassed.",
             "criteria": {
-                "yes": "Every approved item has a concrete pre-execution step, including planned post-execution verification and reporting; missing execution output is not a gap.",
-                "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned prompt is omitted, contradicted, or bypassed."
+                "yes": "Every real requirement has a concrete pre-execution step, including planned post-execution verification; proxy workflow and missing execution output are not gaps.",
+                "no": "A requested behavior, acceptance criterion, or explicit constraint from the pinned request is omitted, contradicted, or bypassed."
             }
         })
     }
 }
 
-/// Concrete feedback for a rejection the Decisions API left unexplained.
-/// One bounded stateless call to the worker model asks for 1-3 bullet points
-/// naming what is missing or contradicted against the pinned prompt; any
-/// failure falls back to a structured checklist.
-async fn rejection_feedback(
+/// A bare `no` is not enough to reject or approve by itself. One bounded,
+/// stateless check on the existing worker review route re-reads the same goal,
+/// the full approved requirements, and the submission on the remainder of the
+/// gate deadline. It may confirm readiness, name a concrete blocker, or admit
+/// uncertainty; a timeout, malformed answer, or low confidence never approves.
+#[derive(Debug, Clone, PartialEq)]
+enum Readiness {
+    Ready { confidence: f64, note: String },
+    Blocked { feedback: String },
+    Uncertain { feedback: String },
+}
+
+async fn independent_readiness(
     egress: &Egress,
     settings: &Settings,
     session: &str,
     kind: &str,
-    pinned: &str,
-    text: &str,
-) -> String {
-    let payload = rejection_feedback_payload(kind, pinned, text);
-    if let Ok(body) = review_post(egress, settings, session, payload).await {
-        if let Some(content) = body
-            .pointer("/choices/0/message/content")
-            .and_then(|item| item.as_str())
-            .map(str::trim)
-            .filter(|content| !content.is_empty())
-        {
-            return clip(content, 600);
-        }
-    }
+    payload: Value,
+    deadline: &Deadline,
+) -> (bool, String) {
+    let reviewed = review_post(egress, settings, session, payload, deadline, |body| {
+        parse_readiness(kind, body).map_err(ReviewAttemptError::invalid)
+    })
+    .await;
+    readiness_feedback(kind, reviewed)
+}
+
+fn rejection_checklist(kind: &str) -> String {
     match kind {
         "requirements" => {
             "Rejected without a recorded reason. Check the submission against the pinned prompt: functional items (is every requested behavior listed?), constraints (are limits and scope boundaries explicit?), forbidden actions (are disallowed approaches named?), verification criteria (how will each item be proven?). Resubmit jev_requirements with the gaps closed.".to_string()
@@ -629,31 +796,133 @@ async fn rejection_feedback(
     }
 }
 
-/// The bounded chat-completions payload behind `rejection_feedback`. It is
-/// separate from the Decisions call so the token budget and the redaction
-/// surface are easy to review.
-fn rejection_feedback_payload(kind: &str, pinned: &str, text: &str) -> Value {
-    let pre_execution = if matches!(kind, "requirements" | "plan") {
-        " The submission is a pre-execution specification or plan: writes and mutating commands \
-         are still locked. Do not flag missing execution results (commit hashes, command or test \
-         output, runtime logs, or a completed final state) as gaps; those artifacts cannot exist \
-         yet."
-    } else {
+/// The bounded chat-completions payload behind the independent readiness
+/// check. The whole accepted goal, approved requirements, and submission are
+/// passed in; the check is separate from the Decisions call so the token
+/// budget and the redaction surface stay easy to review.
+fn readiness_payload(kind: &str, pinned: &str, approved_requirements: &str, text: &str) -> Value {
+    let requirements = if kind == "requirements" {
         ""
+    } else {
+        approved_requirements
+    };
+    let submission_cap = if kind == "requirements" {
+        REQUIREMENTS_STATE_CAP
+    } else {
+        PLAN_STATE_CAP
     };
     json!({
         "model": REVIEW_MODEL,
         "temperature": 0,
         "max_tokens": REVIEW_MAX_TOKENS,
         "messages": [
-            {"role": "system", "content": format!("A staged supervisor rejected a worker's submission without recording a reason. Read the pinned prompt and the submission, then answer with 1-3 short bullet lines, each starting with '-', naming exactly what is missing or contradicted. No preamble, no JSON, and do not restate the submission.{pre_execution}")},
+            {"role": "system", "content": "An approval judge returned a bare `no` with no recorded reason. Independently decide whether this pre-execution submission is ready against the same goal. The proxy already enforces triage, submission, and approvals; do not require the document to describe that workflow, and do not flag missing execution results (command output, test logs, commit hashes, final status) — those can only exist after approval. Judge only the user's real requirements, acceptance criteria, constraints, and forbidden actions. Return strict JSON {\"verdict\":\"ready\"|\"blocked\"|\"uncertain\",\"confidence\":0.0-1.0,\"requirement\":\"the specific missing or contradicted section, requirement, or constraint\",\"detail\":\"a one-line explanation\",\"fix\":\"concrete required change\"}. For ready, put a brief readiness explanation in detail and omit requirement and fix; a ready that also names a blocker or fix is contradictory and is not accepted. Use ready only when every real item has a concrete executable step; blocked only for a specific omission, contradiction, or bypass; uncertain when the evidence is insufficient, and never guess. The proxy chooses the resubmit tool, so do not return a next step."},
             {"role": "user", "content": format!(
-                "kind: {kind}\n\npinned prompt:\n{}\n\nsubmission:\n{}",
-                clip(pinned, PINNED_PROMPT_CAP),
-                clip(text, REQUIREMENTS_STATE_CAP),
+                "kind: {kind}\n\ngoal (pinned prompt):\n{}\n\napproved requirements:\n{}\n\nsubmission:\n{}",
+                pin_goal(pinned),
+                clip_document(requirements, APPROVED_REQUIREMENTS_CAP),
+                clip_document(text, submission_cap),
             )}
         ]
     })
+}
+
+fn field_text(object: &serde_json::Map<String, Value>, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        object
+            .get(*name)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Strict readiness parser. `ready` must be the final `message.content` (not
+/// a reasoning trace), must carry a brief explanation and a numeric
+/// confidence, and must not also name a blocker or a required fix; a
+/// contradictory `ready` stays closed, like a `PASS` with findings. `blocked`
+/// needs a concrete requirement/section and a fix, but the resubmit tool is
+/// chosen by the proxy, never by a model-supplied next step.
+fn parse_readiness(kind: &str, body: &Value) -> Result<Readiness, String> {
+    let content = review_content(body).ok_or_else(|| "missing final content".to_string())?;
+    let parsed: Value =
+        serde_json::from_str(content).map_err(|_| "invalid final JSON".to_string())?;
+    let object = parsed
+        .as_object()
+        .ok_or_else(|| "readiness json is not an object".to_string())?;
+    let verdict = object.get("verdict").and_then(Value::as_str).unwrap_or("");
+    let confidence = object
+        .get("confidence")
+        .and_then(|value| value.as_f64())
+        .filter(|value| (0.0..=1.0).contains(value));
+    let area = field_text(object, &["requirement", "section"]);
+    let note = field_text(object, &["detail", "summary", "reason"]);
+    let fix = field_text(object, &["fix", "required_fix"]);
+    match verdict {
+        "ready" => {
+            let confidence = confidence.ok_or_else(|| "ready without confidence".to_string())?;
+            let note = note.ok_or_else(|| "ready without an explanation".to_string())?;
+            if ["requirement", "section", "blocker", "fix", "required_fix"]
+                .iter()
+                .any(|field| object.contains_key(*field))
+            {
+                return Err("contradictory ready with a blocker or fix".to_string());
+            }
+            Ok(Readiness::Ready { confidence, note })
+        }
+        "blocked" => {
+            let area =
+                area.ok_or_else(|| "blocked without a concrete requirement/section".to_string())?;
+            let fix = fix.ok_or_else(|| "blocked without a fix".to_string())?;
+            Ok(Readiness::Blocked {
+                feedback: format!(
+                    "Rejected: {area}\nRequired fix: {fix}\nNext: resubmit {}.",
+                    submit_tool(kind)
+                ),
+            })
+        }
+        "uncertain" => {
+            let about = area
+                .or(note)
+                .map(|about| format!(" about {about}"))
+                .unwrap_or_default();
+            Ok(Readiness::Uncertain {
+                feedback: format!(
+                    "The approval judge returned a bare `no` and the independent readiness check is uncertain{about}. Do not resubmit a reworded version: ask the user to clarify the goal or the missing requirement, then resubmit {}.",
+                    submit_tool(kind)
+                ),
+            })
+        }
+        _ => Err("unknown readiness verdict".to_string()),
+    }
+}
+
+fn readiness_feedback(kind: &str, reviewed: Result<Readiness, ReviewError>) -> (bool, String) {
+    match reviewed {
+        Ok(Readiness::Ready { confidence, note }) if confidence >= READINESS_MIN_CONFIDENCE => (
+            true,
+            format!(
+                "approved by the independent readiness check: {note} (confidence {confidence:.2})"
+            ),
+        ),
+        Ok(Readiness::Ready { confidence, .. }) => (
+            false,
+            format!(
+                "The approval judge returned a bare `no`; the independent readiness check reported only {confidence:.2} confidence, below the {READINESS_MIN_CONFIDENCE:.2} floor, so nothing is approved. Resubmit {} with the missing evidence, or ask the user to clarify the goal.",
+                submit_tool(kind)
+            ),
+        ),
+        Ok(Readiness::Blocked { feedback }) => (false, feedback),
+        Ok(Readiness::Uncertain { feedback }) => (false, feedback),
+        Err(err) => (
+            false,
+            format!(
+                "Rejected without a recorded reason; the independent readiness check could not confirm readiness ({err}).\n{}",
+                rejection_checklist(kind)
+            ),
+        ),
+    }
 }
 
 /// The bounded triage question. Kept separate from the network call so the
@@ -770,7 +1039,7 @@ pub async fn review_text(
     excerpt: &str,
     audience: &str,
     requirements: &str,
-) -> Result<ReviewJson, String> {
+) -> Result<ReviewJson, ReviewError> {
     call_review(
         egress,
         settings,
@@ -792,7 +1061,7 @@ async fn call_review(
     session: &str,
     part: &str,
     user: &str,
-) -> Result<ReviewJson, String> {
+) -> Result<ReviewJson, ReviewError> {
     let system = match part {
         "text" => {
             "You review a document excerpt against the stated audience and requirements. Check structure, omissions of required material, and factual consistency with the requirements. Return strict JSON {\"verdict\":\"PASS\"|\"FAIL\",\"summary\":\"one line\",\"findings\":[{\"requirement\":\"\",\"category\":\"missing_requirement\"|\"fabricated_claim\"|\"unverified\",\"detail\":\"\",\"required_fix\":\"\"}]}. PASS only when findings is empty."
@@ -800,7 +1069,7 @@ async fn call_review(
         "slop" => {
             "You are a hostile prose reviewer. Inspect the excerpt for unsupported claims, leaps of inference, filler prose, and hallucinated references (citations that do not exist or do not say what is claimed). Return strict JSON {\"verdict\":\"PASS\"|\"FAIL\",\"summary\":\"one line\",\"findings\":[{\"requirement\":\"\",\"category\":\"fabricated_claim\"|\"unverified\",\"detail\":\"\",\"required_fix\":\"\"}]}. PASS only when findings is empty."
         }
-        _ => return Err(format!("unknown review part {part}")),
+        _ => return Err(ReviewError::InvalidVerdict(format!("unknown review part {part}"))),
     };
     let payload = json!({
         "model": REVIEW_MODEL,
@@ -811,124 +1080,357 @@ async fn call_review(
             {"role": "user", "content": user}
         ]
     });
-    let body = review_post(egress, settings, session, payload).await?;
-    parse_review(&body)
+    let deadline = Deadline::new(settings.judge_timeout);
+    review_post(egress, settings, session, payload, &deadline, parse_review).await
 }
 
-/// One stateless chat-completions call to the worker origin. Document
-/// reviews and unexplained approval rejections use this path. Any non-2xx
-/// response, transport error, or parse error is logged to stderr with a
-/// redacted, clipped body and returned as a short `Err` for the caller to
-/// fail open on.
-async fn review_post(
+#[derive(Debug)]
+enum ReviewAttemptError {
+    Unavailable(String),
+    InvalidVerdict {
+        detail: String,
+        declared_failure: bool,
+    },
+}
+
+impl ReviewAttemptError {
+    fn invalid(detail: impl Into<String>) -> Self {
+        Self::InvalidVerdict {
+            detail: detail.into(),
+            declared_failure: false,
+        }
+    }
+
+    fn detail(&self) -> &str {
+        match self {
+            Self::Unavailable(detail) | Self::InvalidVerdict { detail, .. } => detail,
+        }
+    }
+}
+
+impl From<ReviewAttemptError> for ReviewError {
+    fn from(error: ReviewAttemptError) -> Self {
+        match error {
+            ReviewAttemptError::Unavailable(detail) => Self::Unavailable(detail),
+            ReviewAttemptError::InvalidVerdict { detail, .. } => Self::InvalidVerdict(detail),
+        }
+    }
+}
+
+/// Validate the endpoint's verdict before choosing a fallback. Both routes
+/// spend from the caller's deadline, including the full response body read.
+async fn review_post<T>(
     egress: &Egress,
     settings: &Settings,
     session: &str,
     payload: Value,
-) -> Result<Value, String> {
-    let url = map_upstream(&settings.worker_origin, "/chat/completions");
-    let request = egress
+    deadline: &Deadline,
+    parse: impl Fn(&Value) -> Result<T, ReviewAttemptError>,
+) -> Result<T, ReviewError> {
+    let primary = review_once(
+        egress,
+        settings,
+        session,
+        payload.clone(),
+        ReviewRoute::Worker,
+        deadline,
+        &parse,
+    )
+    .await;
+    let primary_err = match primary {
+        Ok(body) => return Ok(body),
+        Err(err) => err,
+    };
+    if !review_fallback_enabled(settings)
+        || matches!(
+            primary_err,
+            ReviewAttemptError::InvalidVerdict {
+                declared_failure: true,
+                ..
+            }
+        )
+    {
+        return Err(primary_err.into());
+    }
+    // Explicit opt-in only: the same bounded request on OpenRouter, with
+    // whatever remains of the one shared deadline.
+    match review_once(
+        egress,
+        settings,
+        session,
+        payload,
+        ReviewRoute::Router,
+        deadline,
+        &parse,
+    )
+    .await
+    {
+        Err(ReviewAttemptError::Unavailable(_))
+            if matches!(primary_err, ReviewAttemptError::InvalidVerdict { .. }) =>
+        {
+            Err(primary_err.into())
+        }
+        result => result.map_err(Into::into),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReviewRoute {
+    Worker,
+    Router,
+}
+
+impl ReviewRoute {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Worker => "review",
+            Self::Router => "review-fallback",
+        }
+    }
+
+    fn origin(self, settings: &Settings) -> &str {
+        match self {
+            Self::Worker => &settings.worker_origin,
+            Self::Router => &settings.openrouter_origin,
+        }
+    }
+
+    fn key(self, settings: &Settings) -> &str {
+        match self {
+            Self::Worker => &settings.worker_key,
+            Self::Router => &settings.router_key,
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::Worker => REVIEW_MODEL,
+            Self::Router => REVIEW_FALLBACK_MODEL,
+        }
+    }
+}
+
+async fn review_once<T>(
+    egress: &Egress,
+    settings: &Settings,
+    session: &str,
+    payload: Value,
+    route: ReviewRoute,
+    deadline: &Deadline,
+    parse: impl Fn(&Value) -> Result<T, ReviewAttemptError>,
+) -> Result<T, ReviewAttemptError> {
+    let operation = route.label();
+    let model = route.model();
+    let url = map_upstream(route.origin(settings), "/chat/completions");
+    let payload = prepare_review_payload(payload, route);
+    let mut request = egress
         .client()
         .post(&url)
-        .bearer_auth(&settings.worker_key)
-        .header("x-opencode-session", session)
+        .bearer_auth(route.key(settings))
         .json(&payload);
-    let response = match tokio::time::timeout(settings.judge_timeout, request.send()).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(err)) => {
-            log_upstream_failure("review", REVIEW_MODEL, &url, None, &err.to_string());
-            return Err(clip(&err.to_string(), 160));
-        }
-        Err(_) => {
-            log_upstream_failure("review", REVIEW_MODEL, &url, None, "timeout");
-            return Err("timeout".into());
+    if matches!(route, ReviewRoute::Worker) {
+        // Empty is rejected by OpenCode Go as MissingSessionID. The caller
+        // normally reuses the worker's session header; this only guards a
+        // direct route call with no prior worker turn.
+        request = request.header("x-opencode-session", review_session_header(session));
+    }
+    let remaining = match deadline.remaining() {
+        Ok(remaining) => remaining,
+        Err(err) => {
+            log_upstream_failure(operation, model, &url, None, "timeout");
+            return Err(ReviewAttemptError::Unavailable(err));
         }
     };
-    let status = response.status();
-    let text = match response.text().await {
-        Ok(text) => text,
-        Err(err) => {
-            log_upstream_failure(
-                "review",
-                REVIEW_MODEL,
-                &url,
-                Some(status.as_u16()),
-                &err.to_string(),
-            );
-            return Err(clip(&err.to_string(), 120));
+    let (status, text) = match tokio::time::timeout(remaining, async {
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(err)) => {
+            log_upstream_failure(operation, model, &url, None, &err.to_string());
+            return Err(ReviewAttemptError::Unavailable(clip(&err.to_string(), 160)));
+        }
+        Err(_) => {
+            log_upstream_failure(operation, model, &url, None, "timeout");
+            return Err(ReviewAttemptError::Unavailable("timeout".into()));
         }
     };
     if !status.is_success() {
-        log_upstream_failure("review", REVIEW_MODEL, &url, Some(status.as_u16()), &text);
-        return Err(format!("http {}", status.as_u16()));
+        log_upstream_failure(operation, model, &url, Some(status.as_u16()), &text);
+        return Err(ReviewAttemptError::Unavailable(format!(
+            "http {}",
+            status.as_u16()
+        )));
     }
-    serde_json::from_str(&text).map_err(|err| {
+    let body: Value = serde_json::from_str(&text).map_err(|err| {
         log_upstream_failure(
-            "review",
-            REVIEW_MODEL,
+            operation,
+            model,
             &url,
             Some(status.as_u16()),
             &format!("parse error: {err}; body: {text}"),
         );
-        clip(&err.to_string(), 120)
+        ReviewAttemptError::invalid("invalid completion JSON")
+    })?;
+    parse(&body).inspect_err(|err| {
+        log_upstream_failure(
+            operation,
+            model,
+            &url,
+            Some(status.as_u16()),
+            &format!("invalid review verdict: {}; body: {text}", err.detail()),
+        );
     })
 }
 
-fn parse_review(body: &Value) -> Result<ReviewJson, String> {
-    let content = body
-        .pointer("/choices/0/message/content")
+/// OpenCode Go disables thinking with `reasoning_effort: none` and ignores
+/// `thinking`. OpenRouter's chat-completions field is `reasoning.effort`
+/// (`none` turns reasoning off). Same spellings `reasoning_effort_of` already
+/// records; they are not sent on the same body because a DeepSeek provider
+/// behind OpenRouter rejects `reasoning_effort: none`.
+fn prepare_review_payload(mut payload: Value, route: ReviewRoute) -> Value {
+    payload["model"] = json!(route.model());
+    match route {
+        ReviewRoute::Worker => {
+            payload["reasoning_effort"] = json!("none");
+        }
+        ReviewRoute::Router => {
+            payload["reasoning"] = json!({ "effort": "none" });
+        }
+    }
+    payload
+}
+
+fn review_session_header(session: &str) -> &str {
+    let session = session.trim();
+    if session.is_empty() {
+        "jev-proxy-review"
+    } else {
+        session
+    }
+}
+
+fn review_content(body: &Value) -> Option<&str> {
+    body.pointer("/choices/0/message/content")
         .and_then(|item| item.as_str())
-        .ok_or_else(|| "missing content".to_string())?;
-    let start = content.find('{').unwrap_or(0);
-    let end = content
-        .rfind('}')
-        .map(|index| index + 1)
-        .unwrap_or(content.len());
-    let parsed: Value =
-        serde_json::from_str(&content[start..end]).map_err(|err| err.to_string())?;
-    let verdict = parsed
+        .map(str::trim)
+        .filter(|content| !content.is_empty())
+}
+
+/// DeepSeek on OpenCode Go returns `reasoning_content`. OpenRouter's
+/// chat-completions equivalent is the `reasoning` string.
+fn review_reasoning(body: &Value) -> Option<&str> {
+    let message = body.pointer("/choices/0/message")?;
+    for key in ["reasoning_content", "reasoning"] {
+        if let Some(text) = message
+            .get(key)
+            .and_then(|item| item.as_str())
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// The first `{` through the last `}` when that span is a JSON value.
+/// A `}` before the `{` yields `None` instead of a backwards slice.
+fn json_object(text: &str) -> Option<Value> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')? + 1;
+    if end <= start {
+        return None;
+    }
+    let slice = text.get(start..end)?;
+    serde_json::from_str(slice).ok()
+}
+
+const REVIEW_CATEGORIES: &[&str] = &[
+    "fabricated_claim",
+    "missing_requirement",
+    "stub_or_cheat",
+    "constraint_violation",
+    "unverified",
+];
+
+/// Strict document-review parser. A structured verdict is mandatory: an
+/// absent or unknown `verdict`, a missing/non-string `summary`, a non-array
+/// `findings`, an unknown category, or a finding without both `detail` and
+/// `required_fix` is rejected instead of being coerced. `PASS` is valid only
+/// with no findings; a contradictory `PASS` carrying findings is downgraded
+/// to `FAIL` and the findings are preserved (fail closed, never dropped).
+fn parse_review(body: &Value) -> Result<ReviewJson, ReviewAttemptError> {
+    let final_content = review_content(body);
+    let content = final_content
+        .or_else(|| review_reasoning(body))
+        .ok_or_else(|| ReviewAttemptError::invalid("missing content"))?;
+    let parsed: Value = if final_content.is_some() {
+        serde_json::from_str(content)
+            .map_err(|_| invalid_document("invalid final JSON", json_object(content).as_ref()))?
+    } else {
+        json_object(content)
+            .ok_or_else(|| ReviewAttemptError::invalid("missing JSON in reasoning"))?
+    };
+    let object = parsed.as_object().ok_or_else(|| {
+        invalid_document(
+            "review JSON is not an object",
+            json_object(content).as_ref(),
+        )
+    })?;
+    parse_review_fields(object).map_err(|detail| invalid_document(detail, Some(&parsed)))
+}
+
+fn invalid_document(detail: impl Into<String>, candidate: Option<&Value>) -> ReviewAttemptError {
+    let declared_failure = candidate.is_some_and(|candidate| {
+        let verdict = candidate
+            .get("verdict")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        verdict.eq_ignore_ascii_case("FAIL")
+            || (verdict.eq_ignore_ascii_case("PASS")
+                && candidate
+                    .get("findings")
+                    .and_then(Value::as_array)
+                    .is_some_and(|findings| !findings.is_empty()))
+    });
+    ReviewAttemptError::InvalidVerdict {
+        detail: detail.into(),
+        declared_failure,
+    }
+}
+
+fn parse_review_fields(object: &serde_json::Map<String, Value>) -> Result<ReviewJson, String> {
+    let verdict = object
         .get("verdict")
         .and_then(|item| item.as_str())
-        .unwrap_or("FAIL")
-        .to_ascii_uppercase();
-    let verdict = if verdict == "PASS" { "PASS" } else { "FAIL" };
-    let summary = parsed
+        .ok_or_else(|| "review JSON has no verdict".to_string())?;
+    if verdict != "PASS" && verdict != "FAIL" {
+        return Err("verdict must be PASS or FAIL".to_string());
+    }
+    let summary = object
         .get("summary")
         .and_then(|item| item.as_str())
-        .unwrap_or("")
+        .ok_or_else(|| "review JSON has no summary".to_string())?
+        .trim()
         .to_string();
-    let findings = parsed
+    let findings = object
         .get("findings")
         .and_then(|item| item.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .map(|item| Finding {
-                    requirement: item
-                        .get("requirement")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    category: normalize_category(
-                        item.get("category")
-                            .and_then(|value| value.as_str())
-                            .unwrap_or(""),
-                    ),
-                    detail: item
-                        .get("detail")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    required_fix: item
-                        .get("required_fix")
-                        .and_then(|value| value.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                })
-                .filter(|finding| !finding.detail.is_empty() || !finding.required_fix.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+        .ok_or_else(|| "findings must be an array".to_string())?
+        .iter()
+        .map(parse_finding)
+        .collect::<Result<Vec<_>, String>>()?;
+    let verdict = if verdict == "PASS" && !findings.is_empty() {
+        "FAIL"
+    } else {
+        verdict
+    };
     Ok(ReviewJson {
         verdict: verdict.to_string(),
         summary,
@@ -936,15 +1438,39 @@ fn parse_review(body: &Value) -> Result<ReviewJson, String> {
     })
 }
 
-fn normalize_category(category: &str) -> String {
-    match category {
-        "fabricated_claim"
-        | "missing_requirement"
-        | "stub_or_cheat"
-        | "constraint_violation"
-        | "unverified" => category.to_string(),
-        _ => "unverified".to_string(),
+fn parse_finding(item: &Value) -> Result<Finding, String> {
+    let object = item
+        .as_object()
+        .ok_or_else(|| "finding is not an object".to_string())?;
+    let category = object
+        .get("category")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "finding has no category".to_string())?;
+    if !REVIEW_CATEGORIES.contains(&category) {
+        return Err("unknown finding category".to_string());
     }
+    let requirement = object
+        .get("requirement")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "finding has no requirement".to_string())?;
+    let detail = object
+        .get("detail")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "finding has no detail".to_string())?;
+    let required_fix = object
+        .get("required_fix")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| "finding has no required_fix".to_string())?;
+    Ok(Finding {
+        requirement: requirement.trim().to_string(),
+        category: category.to_string(),
+        detail: detail.to_string(),
+        required_fix: required_fix.to_string(),
+    })
 }
 
 pub fn safety_block(command: &str, workspace: &str) -> Option<String> {
@@ -959,10 +1485,7 @@ pub fn safety_block(command: &str, workspace: &str) -> Option<String> {
             Some(trimmed)
         }
     };
-    match policy::classify_shell(command, workspace, &[], policy::BashReadMode::Off) {
-        ShellClass::Hard { reason } => Some(reason),
-        _ => None,
-    }
+    policy::hard_shell_denial(command, workspace)
 }
 
 /// A command whose only effect is running verification. Every segment must
@@ -1041,7 +1564,12 @@ fn read_only_segment(segment: &str) -> bool {
         // Inspection commands that never mutate. `env` and `printenv` stay
         // out: they dump the environment, including secret variables.
         "ls" | "cat" | "grep" | "head" | "tail" | "pwd" | "wc" | "which" | "readlink" | "stat"
-        | "file" => true,
+        | "file" | "od" | "hexdump" | "strings" | "sha256sum" | "md5sum" | "b2sum" => true,
+        "xxd" => read_only_xxd(segment, &tokens),
+        // `unzip` may extract; only listing (`-l`) and stdout (`-p`) forms
+        // are inspections. Likewise `tar` must list, not extract or create.
+        "unzip" => read_only_unzip(&tokens),
+        "tar" => read_only_tar(&tokens),
         // `rg --pre` runs an arbitrary command before searching; that is not
         // a read-only inspection even though the search itself is.
         "rg" => !tokens
@@ -1060,6 +1588,141 @@ fn read_only_segment(segment: &str) -> bool {
         "nix" => read_only_nix(&tokens),
         _ => false,
     }
+}
+
+/// The first file operand is input and the second is output. Count operands
+/// only when shell expansion cannot change how the utility sees them.
+fn read_only_xxd(segment: &str, tokens: &[String]) -> bool {
+    let mut scanner = policy::QuoteScanner::default();
+    let mut index = 0;
+    let mut word_started = false;
+    let mut word_has_text = false;
+    while index < segment.len() {
+        let ch = segment[index..].chars().next().unwrap();
+        let (context, next) = scanner.step(segment, index);
+        match context {
+            policy::QuoteCtx::Plain if ch.is_whitespace() => {
+                if !matches!(ch, ' ' | '\t') || (word_started && !word_has_text) {
+                    return false;
+                }
+                word_started = false;
+                word_has_text = false;
+            }
+            policy::QuoteCtx::Plain if matches!(ch, '$' | '*' | '?' | '[' | '{' | '~') => {
+                return false;
+            }
+            policy::QuoteCtx::Double if ch == '$' => return false,
+            policy::QuoteCtx::Escaped(_) if ch == '\n' => return false,
+            policy::QuoteCtx::Syntax => word_started = true,
+            _ => {
+                word_started = true;
+                word_has_text = true;
+            }
+        }
+        index = next;
+    }
+    if word_started && !word_has_text {
+        return false;
+    }
+
+    let mut args = tokens.iter().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-a" | "-b" | "-C" | "-E" | "-e" | "-h" | "-i" | "-p" | "-ps" | "-r" | "-u" | "-v" => {}
+            "-c" | "-g" | "-l" | "-n" | "-o" | "-R" | "-s" => {
+                if args.next().is_none() {
+                    return false;
+                }
+            }
+            "-" => return args.next().is_none(),
+            _ if !arg.starts_with('-') => return args.next().is_none(),
+            _ if matches!(
+                arg.as_bytes(),
+                [
+                    b'-',
+                    b'c' | b'g' | b'l' | b'o' | b's',
+                    b'0'..=b'9' | b'+' | b'-',
+                    ..
+                ]
+            ) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `unzip -l` lists an archive and `unzip -p` writes selected members to
+/// stdout. Any other option (notably `-d`, extraction, overwrite, password)
+/// writes files or handles secrets, so the segment stays mutating.
+fn read_only_unzip(tokens: &[String]) -> bool {
+    let mut lists_or_prints = false;
+    for token in tokens.iter().skip(1) {
+        let Some(flags) = token.strip_prefix('-') else {
+            continue;
+        };
+        if flags.is_empty() || flags.starts_with('-') {
+            // A bare `-` is not an unzip option; long options are not part
+            // of the documented read-only surface.
+            return false;
+        }
+        for flag in flags.chars() {
+            match flag {
+                'l' | 'p' => lists_or_prints = true,
+                // Quiet only suppresses the progress line.
+                'q' => {}
+                _ => return false,
+            }
+        }
+    }
+    lists_or_prints
+}
+
+/// `tar -t` / `--list` reads an archive. Extraction, creation, append, and
+/// update (`-x`, `-c`, `-r`, `-u`) all write. `-O` / `--to-stdout` keeps the
+/// extraction on stdout.
+fn read_only_tar(tokens: &[String]) -> bool {
+    let mut lists = false;
+    let mut index = 1;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        if let Some(long) = token.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or("");
+            match name {
+                "list" => lists = true,
+                "file" | "gzip" | "bzip2" | "xz" | "zstd" | "verbose" | "to-stdout"
+                | "no-recursion" | "absolute-names" => {
+                    if name == "file" && !long.contains('=') {
+                        // --file takes the archive path as its operand.
+                        index += 1;
+                    }
+                }
+                _ => return false,
+            }
+        } else if let Some(flags) = token.strip_prefix('-') {
+            if flags.is_empty() {
+                return false;
+            }
+            for flag in flags.chars() {
+                match flag {
+                    't' => lists = true,
+                    'f' | 'v' | 'z' | 'j' | 'J' | 'O' => {}
+                    _ => return false,
+                }
+            }
+        } else if index == 1 && token.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            // Old-style bundle before the first operand: `tar tf a.tar.gz`
+            // is a listing, `tar xf a.tar` is not.
+            for flag in token.chars() {
+                match flag {
+                    't' => lists = true,
+                    'f' | 'v' | 'z' | 'j' | 'J' | 'O' => {}
+                    _ => return false,
+                }
+            }
+        }
+        index += 1;
+    }
+    lists
 }
 
 fn read_only_find(tokens: &[String]) -> bool {
@@ -1441,6 +2104,38 @@ fn clip(text: &str, max: usize) -> String {
     out
 }
 
+/// UTF-8-safe head-and-tail clip for an accepted document. Text that fits is
+/// returned unchanged (no re-truncation). A longer document keeps both ends
+/// within `max`, so a trailing verification or reporting step is not silently
+/// dropped, and a multi-byte character is never split.
+fn clip_document(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    const MARKER: &str = "\n…\n";
+    if max <= MARKER.len() {
+        return clip(text, max);
+    }
+    let budget = max - MARKER.len();
+    let head = clip(text, budget / 2);
+    let tail_budget = budget - budget / 2;
+    let mut tail_start = text.len() - tail_budget;
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head.len() {
+        return clip(text, max);
+    }
+    format!("{head}{MARKER}{}", &text[tail_start..])
+}
+
+/// Pin the goal through the same tail-preserving clip everywhere: the normal
+/// HTTP path, the explicit triage fallback, and the workflow transitions must
+/// not disagree about the pinned text.
+pub(crate) fn pin_goal(text: &str) -> String {
+    clip_document(text, PINNED_PROMPT_CAP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1739,43 +2434,51 @@ mod tests {
     }
 
     #[test]
-    fn pinned_prompt_storage_keeps_eight_kilobytes() {
-        let long = "g".repeat(9000);
+    fn pinned_prompt_storage_keeps_the_whole_accepted_text() {
+        let long = format!("{}TAIL", "g".repeat(8990));
         let mut triaged = Workflow::default();
         note_triage(&mut triaged, &long, "staged");
         assert_eq!(triaged.pinned_prompt.len(), PINNED_PROMPT_CAP);
+        assert!(
+            triaged.pinned_prompt.ends_with("TAIL"),
+            "the pinned tail was dropped"
+        );
 
         let mut requirements = Workflow::default();
-        note_requirements(&mut requirements, &long, true);
+        let accepted = "r".repeat(9000);
+        note_requirements(&mut requirements, &accepted, true);
         assert!(requirements.pinned_prompt.is_empty());
         assert_eq!(
-            requirements
-                .approved_requirements
-                .as_deref()
-                .unwrap_or("")
-                .len(),
-            8000
+            requirements.approved_requirements.as_deref().unwrap_or(""),
+            accepted.as_str(),
+            "an accepted requirements submission was re-clipped"
         );
 
         let mut reaimed = Workflow::default();
         note_reaim(&mut reaimed, &long);
         assert_eq!(reaimed.pinned_prompt.len(), PINNED_PROMPT_CAP);
+        assert!(reaimed.pinned_prompt.ends_with("TAIL"));
     }
 
     #[test]
-    fn approval_state_uses_separate_bounded_fields() {
-        let pinned = "p".repeat(9000);
-        let requirements = "r".repeat(9000);
-        let plan = "l".repeat(9000);
+    fn approval_state_carries_the_whole_accepted_fields() {
+        let pinned = format!("{}PINNED-TAIL", "p".repeat(8990));
+        let requirements = format!("{}REQ-TAIL", "r".repeat(DOCUMENT_MAX_BYTES - 8));
+        let plan = format!("{}PLAN-TAIL", "l".repeat(DOCUMENT_MAX_BYTES - 9));
 
         let req = approval_state("requirements", &pinned, "", &requirements);
         assert_eq!(
             req["pinned_prompt"].as_str().unwrap_or("").len(),
             PINNED_PROMPT_CAP
         );
+        assert!(req["pinned_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("PINNED-TAIL"));
         assert_eq!(
-            req["requirements"].as_str().unwrap_or("").len(),
-            REQUIREMENTS_STATE_CAP
+            req["requirements"].as_str().unwrap_or(""),
+            requirements.as_str(),
+            "requirements were re-clipped before review"
         );
         assert!(req.get("submission").is_none());
         assert!(req.get("plan").is_none());
@@ -1783,20 +2486,50 @@ mod tests {
         let plan_state = approval_state("plan", &pinned, &requirements, &plan);
         assert_eq!(
             plan_state["pinned_prompt"].as_str().unwrap_or("").len(),
-            PLAN_PINNED_CAP
+            PINNED_PROMPT_CAP
+        );
+        assert!(plan_state["pinned_prompt"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("PINNED-TAIL"));
+        assert_eq!(
+            plan_state["approved_requirements"].as_str().unwrap_or(""),
+            requirements.as_str(),
+            "approved requirements were re-clipped before plan review"
         );
         assert_eq!(
-            plan_state["approved_requirements"]
-                .as_str()
-                .unwrap_or("")
-                .len(),
-            APPROVED_REQUIREMENTS_CAP
-        );
-        assert_eq!(
-            plan_state["plan"].as_str().unwrap_or("").len(),
-            PLAN_STATE_CAP
+            plan_state["plan"].as_str().unwrap_or(""),
+            plan.as_str(),
+            "the accepted plan was re-clipped before review"
         );
         assert!(plan_state.get("submission").is_none());
+    }
+
+    #[test]
+    fn approval_state_keeps_the_tail_of_an_oversized_document() {
+        let long = format!("{}{}", "h".repeat(DOCUMENT_MAX_BYTES), "OVERSIZED-TAIL");
+        let state = approval_state("plan", "goal", &long, &long);
+        let plan = state["plan"].as_str().unwrap_or("");
+        assert_eq!(plan.len(), PLAN_STATE_CAP);
+        assert!(plan.contains('…'), "{plan}");
+        assert!(plan.ends_with("OVERSIZED-TAIL"), "tail was dropped");
+        let requirements = state["approved_requirements"].as_str().unwrap_or("");
+        assert_eq!(requirements.len(), APPROVED_REQUIREMENTS_CAP);
+        assert!(requirements.ends_with("OVERSIZED-TAIL"));
+    }
+
+    #[test]
+    fn clip_document_keeps_both_ends_and_utf8() {
+        assert_eq!(clip_document("short", 80), "short");
+        let text = format!("{}{}", "привет ".repeat(2000), "ХВОСТ");
+        for max in [80, 101, 1000, DOCUMENT_MAX_BYTES] {
+            let clipped = clip_document(&text, max);
+            assert!(clipped.len() <= max, "{max}");
+            assert!(text.is_char_boundary(clipped.len()) || clipped.len() < text.len());
+            assert!(clipped.starts_with("привет"), "{max}");
+            assert!(clipped.ends_with("ХВОСТ"), "{max}");
+            assert!(clipped.contains('…'), "{max}");
+        }
     }
 
     #[test]
@@ -1827,21 +2560,238 @@ mod tests {
     }
 
     #[test]
-    fn rejection_feedback_payload_marks_documents_as_pre_execution() {
+    fn approval_question_separates_workflow_and_post_execution_results() {
         for kind in ["requirements", "plan"] {
-            let payload = rejection_feedback_payload(kind, "pinned prompt", "submission text");
+            let question = approval_question(kind).to_string();
+            assert!(question.contains("already enforced"), "{kind}: {question}");
+            assert!(question.contains("triage"), "{kind}: {question}");
+            assert!(question.contains("after execution"), "{kind}: {question}");
+            assert!(question.contains("real request"), "{kind}: {question}");
+            assert!(
+                question.contains("does not restate it"),
+                "{kind}: {question}"
+            );
+        }
+    }
+
+    #[test]
+    fn readiness_payload_marks_workflow_and_results_out_of_scope() {
+        for kind in ["requirements", "plan"] {
+            let payload = readiness_payload(
+                kind,
+                "pinned prompt",
+                "approved requirements",
+                "submission text",
+            );
             let system = payload["messages"][0]["content"]
                 .as_str()
                 .unwrap_or_default();
             assert!(system.contains("pre-execution"), "{kind}: {system}");
             assert!(system.contains("commit hashes"), "{kind}: {system}");
-            assert!(system.contains("Do not flag"), "{kind}: {system}");
+            assert!(system.contains("execution results"), "{kind}: {system}");
+            assert!(
+                system.contains("proxy already enforces"),
+                "{kind}: {system}"
+            );
+            assert!(
+                system.contains("do not return a next step"),
+                "{kind}: {system}"
+            );
             let user = payload["messages"][1]["content"]
                 .as_str()
                 .unwrap_or_default();
             assert!(user.contains("pinned prompt"), "{kind}: {user}");
+            assert!(user.contains("approved requirements"), "{kind}: {user}");
             assert!(user.contains("submission text"), "{kind}: {user}");
         }
+    }
+
+    #[test]
+    fn readiness_payload_carries_full_goal_requirements_and_submission() {
+        let pinned = format!("{}PINNED-TAIL", "p".repeat(8990));
+        let requirements = format!("{}REQ-TAIL", "r".repeat(DOCUMENT_MAX_BYTES - 8));
+        let plan = format!("{}PLAN-TAIL", "l".repeat(DOCUMENT_MAX_BYTES - 9));
+        let payload = readiness_payload("plan", &pinned, &requirements, &plan);
+        let user = payload["messages"][1]["content"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(user.contains("PINNED-TAIL"), "pinned tail is missing");
+        assert!(
+            user.contains(&requirements),
+            "approved requirements were clipped"
+        );
+        assert!(user.contains(&plan), "the submission was clipped");
+    }
+
+    fn readiness_body(value: serde_json::Value) -> Value {
+        json!({"choices": [{"message": {"content": value.to_string()}}]})
+    }
+
+    fn readiness_decision(kind: &str, body: &Value) -> (bool, String) {
+        readiness_feedback(
+            kind,
+            parse_readiness(kind, body).map_err(ReviewError::InvalidVerdict),
+        )
+    }
+
+    #[test]
+    fn readiness_ready_requires_final_content_explanation_and_no_fix() {
+        let body = readiness_body(
+            json!({"verdict":"ready","confidence":0.9,"detail":"every item is covered"}),
+        );
+        let (approved, feedback) = readiness_decision("requirements", &body);
+        assert!(approved, "{feedback}");
+        assert!(
+            feedback.contains("approved by the independent readiness check"),
+            "{feedback}"
+        );
+
+        // A readiness verdict that only exists in the reasoning trace is not
+        // the final answer and must not approve.
+        let reasoning_only = json!({
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": "{\"verdict\":\"ready\",\"confidence\":0.99,\"detail\":\"ok\"}"
+                }
+            }]
+        });
+        let (approved, feedback) = readiness_decision("requirements", &reasoning_only);
+        assert!(!approved, "{feedback}");
+        assert!(
+            feedback.contains("could not confirm readiness"),
+            "{feedback}"
+        );
+
+        // A ready without a brief explanation is closed.
+        let body = readiness_body(json!({"verdict":"ready","confidence":0.9}));
+        let (approved, feedback) = readiness_decision("requirements", &body);
+        assert!(!approved, "{feedback}");
+
+        // A contradictory ready that also carries a fix stays closed, just
+        // like a PASS with findings.
+        let body = readiness_body(
+            json!({"verdict":"ready","confidence":0.9,"detail":"looks fine","fix":"add tests"}),
+        );
+        let (approved, feedback) = readiness_decision("requirements", &body);
+        assert!(!approved, "{feedback}");
+        assert!(
+            feedback.contains("could not confirm readiness"),
+            "{feedback}"
+        );
+    }
+
+    #[test]
+    fn readiness_requires_a_single_object_and_omitted_blocker_fields() {
+        let valid = json!({"verdict":"ready","confidence":0.9,"detail":"every item is covered"});
+        for content in [
+            format!("Draft decision: {valid}"),
+            format!("[{valid}]"),
+            format!("{valid}\nDraft decision"),
+        ] {
+            let body = review_body_with(&content);
+            assert!(!readiness_decision("requirements", &body).0, "{content}");
+        }
+
+        for field in ["requirement", "section", "blocker", "fix", "required_fix"] {
+            for value in [Value::Null, json!([]), json!(false), json!("")] {
+                let mut invalid = valid.clone();
+                invalid[field] = value;
+                let body = readiness_body(invalid);
+                assert!(!readiness_decision("requirements", &body).0, "{field}");
+            }
+        }
+    }
+
+    #[test]
+    fn readiness_blocked_names_fix_and_uses_the_proxy_tool() {
+        let body = readiness_body(json!({
+            "verdict":"blocked","confidence":0.9,
+            "requirement":"requirement 3: no secrets",
+            "detail":"the plan does not say how secrets are kept out",
+            "fix":"add a redaction step",
+            "next_step":"call some_model_tool"
+        }));
+        let (approved, feedback) = readiness_decision("plan", &body);
+        assert!(!approved, "{feedback}");
+        assert!(feedback.contains("requirement 3: no secrets"), "{feedback}");
+        assert!(
+            feedback.contains("Required fix: add a redaction step"),
+            "{feedback}"
+        );
+        assert!(
+            feedback.contains("Next: resubmit jev_plan_review."),
+            "{feedback}"
+        );
+        assert!(!feedback.contains("some_model_tool"), "{feedback}");
+    }
+
+    #[test]
+    fn readiness_uncertain_low_confidence_and_garbage_never_approve() {
+        let uncertain = readiness_body(json!({"verdict":"uncertain","detail":"goal is ambiguous"}));
+        let (approved, feedback) = readiness_decision("requirements", &uncertain);
+        assert!(!approved, "{feedback}");
+        assert!(feedback.contains("ask the user"), "{feedback}");
+
+        let low = readiness_body(json!({"verdict":"ready","confidence":0.1,"detail":"maybe"}));
+        let (approved, feedback) = readiness_decision("requirements", &low);
+        assert!(!approved, "{feedback}");
+        assert!(feedback.contains("below the 0.70 floor"), "{feedback}");
+
+        let garbage = readiness_body(json!({"verdict":"yes"}));
+        let (approved, feedback) = readiness_decision("requirements", &garbage);
+        assert!(!approved, "{feedback}");
+        assert!(
+            feedback.contains("could not confirm readiness"),
+            "{feedback}"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_uses_only_the_remaining_gate_budget() {
+        let settings = staged();
+        let egress = Egress::new("http://127.0.0.1:9").expect("test egress");
+        // The Decisions call spent the whole gate budget: the follow-up must
+        // fail without a fresh timeout or a network call.
+        let deadline = Deadline {
+            at: tokio::time::Instant::now() - std::time::Duration::from_millis(1),
+        };
+        let payload = readiness_payload("requirements", "goal", "", "submission");
+        let (approved, feedback) = independent_readiness(
+            &egress,
+            &settings,
+            "session",
+            "requirements",
+            payload,
+            &deadline,
+        )
+        .await;
+        assert!(!approved, "{feedback}");
+        assert!(feedback.contains("timeout"), "{feedback}");
+        assert!(
+            feedback.contains("could not confirm readiness"),
+            "{feedback}"
+        );
+    }
+
+    #[test]
+    fn write_lock_reason_names_the_stage_next_step() {
+        let mut state = Workflow::default();
+        let idle = write_lock_reason(&state);
+        assert!(idle.contains("jev_triage"), "{idle}");
+
+        state.stage = Stage::Requirements;
+        let requirements = write_lock_reason(&state);
+        assert!(requirements.contains("jev_requirements"), "{requirements}");
+        assert!(!requirements.contains("jev_triage"), "{requirements}");
+
+        state.stage = Stage::Plan;
+        let plan = write_lock_reason(&state);
+        assert!(plan.contains("jev_plan_review"), "{plan}");
+        assert!(!plan.contains("jev_triage"), "{plan}");
+
+        assert_ne!(idle, requirements);
+        assert_ne!(requirements, plan);
     }
 
     #[test]
@@ -1874,15 +2824,368 @@ mod tests {
     }
 
     #[test]
-    fn rejection_feedback_payload_raises_the_token_budget() {
-        let payload = rejection_feedback_payload("plan", "pinned prompt", "plan text");
+    fn readiness_payload_raises_the_token_budget() {
+        let payload = readiness_payload(
+            "plan",
+            "pinned prompt",
+            "approved requirements",
+            "plan text",
+        );
         assert_eq!(payload["model"], REVIEW_MODEL);
         assert_eq!(payload["max_tokens"], 1024);
         let user = payload["messages"][1]["content"]
             .as_str()
             .unwrap_or_default();
         assert!(user.contains("pinned prompt"), "{user}");
+        assert!(user.contains("approved requirements"), "{user}");
         assert!(user.contains("plan text"), "{user}");
+    }
+
+    #[test]
+    fn readiness_ignores_reasoning_bullets_and_requires_structured_json() {
+        let reasoning = "\
+We need answer with 1-3 short bullet lines.
+- missing verification
+- constraints are not explicit
+- forbidden actions are omitted
+- a fourth bullet is dropped
+still thinking";
+        let worker = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": reasoning
+                }
+            }]
+        });
+        let (approved, feedback) = readiness_decision("requirements", &worker);
+        assert!(!approved, "{feedback}");
+        assert!(
+            feedback.contains("could not confirm readiness"),
+            "{feedback}"
+        );
+        assert!(feedback.contains("functional items"), "{feedback}");
+        assert!(!feedback.contains("We need answer"), "{feedback}");
+    }
+
+    #[test]
+    fn empty_review_falls_back_to_the_checklist() {
+        let empty = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"content": "", "reasoning_content": ""}
+            }]
+        });
+        let (approved, feedback) = readiness_decision("requirements", &empty);
+        assert!(!approved, "{feedback}");
+        assert!(
+            feedback.contains("Rejected without a recorded reason"),
+            "{feedback}"
+        );
+        assert!(feedback.contains("functional items"), "{feedback}");
+        assert!(feedback.contains("jev_requirements"), "{feedback}");
+
+        let preamble = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "content": null,
+                    "reasoning": "We need answer with 1-3 short bullet lines, each starting with '-'."
+                }
+            }]
+        });
+        let (approved, feedback) = readiness_decision("requirements", &preamble);
+        assert!(!approved, "{feedback}");
+        assert!(
+            feedback.contains("Rejected without a recorded reason"),
+            "{feedback}"
+        );
+        assert!(!feedback.contains("We need answer"), "{feedback}");
+    }
+
+    #[test]
+    fn document_review_accepts_verdict_from_reasoning() {
+        let body = json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {
+                    "content": "",
+                    "reasoning": "thinking › first\n{\"verdict\":\"FAIL\",\"summary\":\"gap\",\"findings\":[]}"
+                }
+            }]
+        });
+        let parsed = parse_review(&body).expect("json in reasoning");
+        assert_eq!(parsed.verdict, "FAIL");
+        assert_eq!(parsed.summary, "gap");
+        assert!(json_object("} {").is_none());
+        assert!(json_object("привет › } {").is_none());
+    }
+
+    #[test]
+    fn deadline_is_shared_across_headers_body_and_fallback() {
+        let deadline = Deadline::new(std::time::Duration::from_secs(1));
+        let first = deadline.remaining().expect("fresh deadline");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let second = deadline.remaining().expect("still running");
+        assert!(second < first, "{second:?} !< {first:?}");
+        let expired = Deadline::new(std::time::Duration::from_millis(1));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(expired.remaining().unwrap_err(), "timeout");
+    }
+
+    #[tokio::test]
+    async fn review_body_read_is_inside_the_one_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // The mock is the upstream proxy: it answers the worker origin with
+        // headers and one fragment, then keeps the body open past the
+        // deadline. A timeout only around `send()` would leak the body read.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock proxy");
+        let addr = listener.local_addr().expect("mock address");
+        let mock = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"partial",
+                )
+                .await
+                .expect("write headers and first fragment");
+            socket.flush().await.expect("flush");
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        });
+
+        let egress = Egress::new(&format!("http://{addr}")).expect("mock proxy client");
+        let mut settings = staged();
+        settings.worker_origin = "http://worker.invalid".to_string();
+        settings.judge_timeout = std::time::Duration::from_millis(150);
+        settings.openrouter_fallback = false;
+        let deadline = Deadline::new(settings.judge_timeout);
+        let started = std::time::Instant::now();
+        let err = review_once(
+            &egress,
+            &settings,
+            "sess-body-timeout",
+            json!({"messages": []}),
+            ReviewRoute::Worker,
+            &deadline,
+            parse_review,
+        )
+        .await
+        .expect_err("held-open body must time out");
+        assert!(matches!(err, ReviewAttemptError::Unavailable(detail) if detail == "timeout"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "deadline was not shared with the body read"
+        );
+        mock.abort();
+    }
+
+    #[test]
+    fn openrouter_review_fallback_requires_the_explicit_flag_and_a_key() {
+        let mut settings = staged();
+        settings.router_key = "router".into();
+        settings.openrouter_fallback = false;
+        assert!(!review_fallback_enabled(&settings));
+
+        settings.openrouter_fallback = true;
+        assert!(review_fallback_enabled(&settings));
+
+        settings.router_key.clear();
+        assert!(!review_fallback_enabled(&settings));
+
+        // The review fallback is independent of the Decisions route; the
+        // Decisions call itself never retries OpenRouter with a Go model id.
+        settings.router_key = "router".into();
+        settings.decisions_route = crate::config::DecisionsRoute::OpenRouter;
+        assert!(review_fallback_enabled(&settings));
+    }
+
+    fn review_body_with(content: &str) -> Value {
+        json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"content": content}
+            }]
+        })
+    }
+
+    #[tokio::test]
+    async fn review_parses_the_endpoint_verdict_before_fallback() {
+        use axum::http::StatusCode;
+        use std::{
+            collections::VecDeque,
+            sync::{Arc, Mutex},
+        };
+
+        let invalid = review_body_with(r#"{"summary":"missing verdict","findings":[]}"#);
+        let pass = review_body_with(r#"{"verdict":"PASS","summary":"ok","findings":[]}"#);
+        let reasoning_only = json!({
+            "choices": [{"message": {
+                "content": "",
+                "reasoning": r#"{"verdict":"ready","confidence":0.99,"detail":"looks ready"}"#
+            }}]
+        });
+        let blocked = readiness_body(json!({
+            "verdict": "blocked",
+            "requirement": "verification",
+            "fix": "name a test command"
+        }));
+        let invalid_fail = review_body_with(r#"{"verdict":"FAIL","summary":"gap","findings":{}}"#);
+        let replies = Arc::new(Mutex::new(VecDeque::from([
+            (StatusCode::OK, invalid.clone()),
+            (StatusCode::OK, pass.clone()),
+            (StatusCode::OK, reasoning_only),
+            (StatusCode::OK, blocked),
+            (StatusCode::OK, invalid),
+            (StatusCode::SERVICE_UNAVAILABLE, json!({})),
+            (StatusCode::OK, invalid_fail),
+            (StatusCode::OK, pass),
+        ])));
+        let pending = Arc::clone(&replies);
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let (status, body) = pending
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("expected review");
+            async move { (status, axum::Json(body)) }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let egress = Egress::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut settings = staged();
+        settings.worker_origin = "http://worker.invalid".to_string();
+        settings.openrouter_origin = "http://router.invalid".to_string();
+        settings.openrouter_fallback = true;
+        settings.router_key = "router-test".to_string();
+        settings.judge_timeout = std::time::Duration::from_secs(2);
+        let verdict = call_review(&egress, &settings, "", "text", "sample")
+            .await
+            .unwrap();
+        assert_eq!(verdict.verdict, "PASS");
+
+        let payload = readiness_payload("requirements", "goal", "", "sample");
+        let deadline = Deadline::new(settings.judge_timeout);
+        let (approved, feedback) =
+            independent_readiness(&egress, &settings, "", "requirements", payload, &deadline).await;
+        assert!(!approved, "{feedback}");
+        assert!(feedback.contains("name a test command"), "{feedback}");
+
+        let result = call_review(&egress, &settings, "", "text", "sample").await;
+        assert!(matches!(result, Err(ReviewError::InvalidVerdict(_))));
+        let result = call_review(&egress, &settings, "", "text", "sample").await;
+        assert!(matches!(result, Err(ReviewError::InvalidVerdict(_))));
+        assert_eq!(
+            replies.lock().unwrap().len(),
+            1,
+            "declared FAIL was retried"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn strict_review_accepts_only_a_complete_pass_or_fail_document() {
+        let pass = review_body_with(r#"{"verdict":"PASS","summary":"ok","findings":[]}"#);
+        let parsed = parse_review(&pass).expect("valid PASS");
+        assert_eq!(parsed.verdict, "PASS");
+        assert!(parsed.findings.is_empty());
+
+        let fail = review_body_with(
+            r#"{"verdict":"FAIL","summary":"gap","findings":[{"requirement":"r","category":"missing_requirement","detail":"d","required_fix":"f"}]}"#,
+        );
+        let parsed = parse_review(&fail).expect("valid FAIL");
+        assert_eq!(parsed.verdict, "FAIL");
+        assert_eq!(parsed.findings.len(), 1);
+        assert_eq!(parsed.findings[0].category, "missing_requirement");
+
+        let contradictory = review_body_with(
+            r#"{"verdict":"PASS","summary":"has findings","findings":[{"requirement":"r","category":"unverified","detail":"d","required_fix":"f"}]}"#,
+        );
+        let parsed = parse_review(&contradictory).expect("contradictory PASS is downgraded");
+        assert_eq!(parsed.verdict, "FAIL");
+        assert_eq!(parsed.findings.len(), 1);
+        assert_eq!(parsed.summary, "has findings");
+    }
+
+    #[test]
+    fn strict_review_rejects_missing_verdict_unknown_category_and_empty_fix() {
+        for content in [
+            r#"Draft verdict: {"verdict":"PASS","summary":"ok","findings":[]}"#,
+            r#"[{"verdict":"PASS","summary":"ok","findings":[]}]"#,
+            r#"{"verdict":"pass","summary":"ok","findings":[]}"#,
+            r#"{"summary":"no verdict","findings":[]}"#,
+            r#"{"verdict":"MAYBE","summary":"bad","findings":[]}"#,
+            r#"{"verdict":"FAIL","summary":"bad category","findings":[{"requirement":"r","category":"invented","detail":"d","required_fix":"f"}]}"#,
+            r#"{"verdict":"FAIL","summary":"empty detail","findings":[{"requirement":"r","category":"unverified","detail":"","required_fix":"f"}]}"#,
+            r#"{"verdict":"FAIL","summary":"empty fix","findings":[{"requirement":"r","category":"unverified","detail":"d","required_fix":" "}]}"#,
+            r#"{"verdict":"FAIL","summary":"not array","findings":{}}"#,
+            r#"{"verdict":"FAIL","findings":[]}"#,
+        ] {
+            let body = review_body_with(content);
+            assert!(parse_review(&body).is_err(), "{content}");
+        }
+        // A FAIL with no findings is still a complete verdict.
+        let bare_fail = review_body_with(r#"{"verdict":"FAIL","summary":"unknown","findings":[]}"#);
+        assert_eq!(parse_review(&bare_fail).unwrap().verdict, "FAIL");
+    }
+
+    #[test]
+    fn clip_does_not_split_multibyte_chars() {
+        assert_eq!(clip("›", 1), "");
+        assert_eq!(clip("›", 2), "");
+        assert_eq!(clip("x›", 2), "x");
+        assert_eq!(clip("x›y", 3), "x");
+        // 26 complete '›' (3 bytes) fit in 80; a byte slice at 80 would panic.
+        let arrows = "›".repeat(40);
+        let clipped = clip(&arrows, 80);
+        assert_eq!(clipped.chars().count(), 26);
+        assert_eq!(clipped.len(), 78);
+        assert!(arrows.is_char_boundary(clipped.len()));
+        let mixed = "привет › — \u{FFFD}e\u{0301}\u{0}tail";
+        for max in 0..mixed.len() + 3 {
+            let out = clip(mixed, max);
+            assert!(out.len() <= max, "{max}");
+            assert!(mixed.is_char_boundary(out.len()));
+            assert!(mixed.starts_with(&out), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn review_request_includes_a_non_empty_opencode_session() {
+        for session in ["", "   ", "sess-review-42"] {
+            let value = review_session_header(session);
+            assert!(!value.is_empty(), "x-opencode-session from {session:?}");
+            assert!(!value.chars().any(char::is_whitespace));
+        }
+        assert_eq!(review_session_header(""), "jev-proxy-review");
+        assert_eq!(
+            review_session_header("  sess-review-42  "),
+            "sess-review-42"
+        );
+
+        let payload = readiness_payload("requirements", "pinned", "", "submission");
+        let worker = prepare_review_payload(payload.clone(), ReviewRoute::Worker);
+        assert_eq!(worker["model"], REVIEW_MODEL);
+        assert_eq!(worker["reasoning_effort"], "none");
+        assert!(worker.get("reasoning").is_none());
+        let router = prepare_review_payload(payload, ReviewRoute::Router);
+        assert_eq!(router["model"], REVIEW_FALLBACK_MODEL);
+        assert_eq!(router["reasoning"]["effort"], "none");
+        assert!(router.get("reasoning_effort").is_none());
+
+        let review = prepare_review_payload(
+            json!({"temperature": 0, "max_tokens": REVIEW_MAX_TOKENS, "messages": []}),
+            ReviewRoute::Worker,
+        );
+        assert_eq!(review["reasoning_effort"], "none");
+        assert_eq!(review["model"], REVIEW_MODEL);
     }
 
     #[test]
@@ -1934,6 +3237,55 @@ mod tests {
             "cargo fmt",
             "cargo test",
             "cargo build",
+        ] {
+            assert!(is_mutating("bash", command), "{command}");
+        }
+    }
+
+    #[test]
+    fn read_only_shell_allows_binary_and_archive_inspection() {
+        for command in [
+            "head -c 600 a | od -c",
+            "xxd -l 64 a",
+            "xxd -l64 'archive [copy]'",
+            "xxd -r input.hex",
+            "xxd -g 1 -",
+            "hexdump -C a",
+            "strings -n 6 a",
+            "sha256sum a",
+            "md5sum a",
+            "b2sum a",
+            "unzip -l a.zip",
+            "unzip -p a.zip",
+            "unzip -lq a.zip",
+            "tar -tf a.tar.gz",
+            "tar -tzf a.tar.gz",
+            "tar --list --file a.tar.gz",
+            "tar -t --file=a.tar.gz",
+            "tar tf a.tar.gz",
+        ] {
+            assert!(!is_mutating("bash", command), "{command}");
+        }
+        for command in [
+            "xxd input.bin output.hex",
+            "xxd -r input.hex output.bin",
+            "xxd -l 64 input.bin output.hex",
+            "xxd - output.hex",
+            "xxd *.bin",
+            "xxd \"$@\"",
+            "xxd -l \"\" input.bin output.hex",
+            "unzip a.zip",
+            "unzip -d out a.zip",
+            "unzip -o a.zip",
+            "unzip -p a.zip > out",
+            "tar -xf a.tar.gz",
+            "tar -xzf a.tar.gz",
+            "tar -cf a.tar src",
+            "tar -rf a.tar src",
+            "tar -uf a.tar src",
+            "tar xf a.tar.gz",
+            "tar -t -C /tmp -xf a.tar.gz",
+            "tar --extract --file a.tar.gz",
         ] {
             assert!(is_mutating("bash", command), "{command}");
         }
@@ -2015,11 +3367,10 @@ mod tests {
     }
 
     #[test]
-    fn background_spawn_with_null_exit_keeps_dirty_and_hook_failures() {
+    fn background_spawn_with_null_exit_keeps_dirty() {
         let settings = staged();
         let mut rolling = crate::state::RollingState::default();
         rolling.workflow.dirty_since_last_verification = true;
-        rolling.hook_fail_repeats = 2;
         note_post(
             &mut rolling.workflow,
             &settings,
@@ -2035,10 +3386,6 @@ mod tests {
         assert!(
             rolling.workflow.dirty_since_last_verification,
             "a background verifier spawn must not clear dirty"
-        );
-        assert_eq!(
-            rolling.hook_fail_repeats, 2,
-            "the post-execute path must not touch steer failure repeats"
         );
 
         rolling.workflow.dirty_since_last_verification = false;
@@ -2058,7 +3405,6 @@ mod tests {
             rolling.workflow.dirty_since_last_verification,
             "a mutating background command must mark the tree dirty"
         );
-        assert_eq!(rolling.hook_fail_repeats, 2);
     }
 
     #[test]
@@ -2328,5 +3674,43 @@ mod tests {
         ] {
             assert!(!is_mutating("bash", safe), "expected read-only: {safe}");
         }
+    }
+
+    #[test]
+    fn generation_token_changes_on_each_transition() {
+        let mut state = Workflow::default();
+        let token = state.result_token();
+        note_triage(&mut state, "goal", "staged");
+        assert!(!state.is_current(token), "triage did not bump generation");
+        let token = state.result_token();
+        note_requirements(&mut state, "requirements", true);
+        assert!(
+            !state.is_current(token),
+            "requirements did not bump generation"
+        );
+        let token = state.result_token();
+        note_plan(&mut state, "plan", true);
+        assert!(!state.is_current(token), "plan did not bump generation");
+        let token = state.result_token();
+        note_course(&mut state, false);
+        assert!(!state.is_current(token), "course did not bump generation");
+        let token = state.result_token();
+        note_reaim(&mut state, "new goal");
+        assert!(!state.is_current(token), "reaim did not bump generation");
+    }
+
+    #[test]
+    fn reset_bumps_epoch_and_restarts_generation() {
+        let mut state = Workflow {
+            stage: Stage::Execute,
+            epoch: 3,
+            generation: 7,
+            ..Workflow::default()
+        };
+        let token = state.result_token();
+        assert_eq!(control(&mut state, "reset"), "reset");
+        assert_ne!(state.result_token(), token);
+        assert_eq!(state.epoch, 4);
+        assert_eq!(state.generation, 0);
     }
 }

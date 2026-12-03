@@ -10,25 +10,6 @@ use serde_json::{json, Value};
 
 use crate::enforce::{message_tool_batch, ToolCall};
 
-/// Pinned objectives that ask the worker to stop before implementing.
-pub fn is_approval_goal(goal: &str) -> bool {
-    let lower = goal.to_ascii_lowercase();
-    [
-        "stop for approval",
-        "wait for approval",
-        "for my approval",
-        "do not implement",
-        "don't implement",
-        "mockup",
-        "mock-up",
-        "ask before editing",
-        "before you edit",
-        "approval checkpoint",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 #[derive(Debug, Clone)]
 pub struct RollingState {
     goal: String,
@@ -48,13 +29,6 @@ pub struct RollingState {
     /// Digest of the initial message to detect a replaced transcript after reset.
     head_digest: Option<String>,
     pub(crate) workspace: String,
-    pub(crate) hook_reads: Vec<(String, u32)>,
-    pub(crate) hook_fail_command: Option<String>,
-    pub(crate) hook_fail_repeats: u32,
-    pub(crate) hook_edit_paths: Vec<String>,
-    pub(crate) hook_turns: u32,
-    pub(crate) hook_last_emit: Option<u32>,
-    pub(crate) hook_latched: Option<String>,
     pub workflow: crate::workflow::Workflow,
 }
 
@@ -74,13 +48,6 @@ impl Default for RollingState {
             streak_signal: None,
             head_digest: None,
             workspace: String::new(),
-            hook_reads: Vec::new(),
-            hook_fail_command: None,
-            hook_fail_repeats: 0,
-            hook_edit_paths: Vec::new(),
-            hook_turns: 0,
-            hook_last_emit: None,
-            hook_latched: None,
             workflow: crate::workflow::Workflow::default(),
         }
     }
@@ -114,7 +81,7 @@ impl RollingState {
                 self.task = task;
                 self.constraints = constraints;
                 if self.workflow.pinned_prompt.is_empty() {
-                    self.workflow.pinned_prompt = clip(&cleaned, 8000);
+                    self.workflow.pinned_prompt = crate::workflow::pin_goal(&cleaned);
                 }
             }
         }
@@ -152,10 +119,6 @@ impl RollingState {
         &self.goal
     }
 
-    pub fn dirty_since_verification(&self) -> bool {
-        self.workflow.dirty_since_last_verification
-    }
-
     /// Reset per-session supervisor memory on `/jev reset`, keeping the
     /// workspace, streak threshold, and transcript cursor so older edits in an
     /// append-only chat do not immediately re-arm the dirty flag.
@@ -186,17 +149,6 @@ impl RollingState {
         let (task, constraints) = classify_task(&self.goal);
         self.task = task;
         self.constraints = constraints;
-    }
-
-    pub(crate) fn reset_hook_episode(&mut self) {
-        self.read_only_streak = 0;
-        self.streak_signal = None;
-        self.hook_fail_command = None;
-        self.hook_fail_repeats = 0;
-        self.hook_edit_paths.clear();
-        self.hook_latched = None;
-        self.signals
-            .retain(|signal| !signal.starts_with("read-only-streak "));
     }
 
     fn record_batch(&mut self, batch: &[ToolCall]) {
@@ -280,7 +232,6 @@ impl RollingState {
         self.read_counts.clear();
         self.read_only_streak = 0;
         self.streak_signal = None;
-        self.hook_reads.clear();
         self.signals.retain(|signal| {
             !signal.starts_with("repeated-read ") && !signal.starts_with("read-only-streak ")
         });
@@ -456,9 +407,7 @@ fn visible_user_text(text: &str) -> Option<String> {
         if !is_runtime_meta_notice(rest) {
             return Some(rest.to_string());
         }
-        let Some((first, tail)) = rest.split_once('\n') else {
-            return None;
-        };
+        let (first, tail) = rest.split_once('\n')?;
         if !is_runtime_meta_notice(first) || tail.trim().is_empty() {
             return None;
         }

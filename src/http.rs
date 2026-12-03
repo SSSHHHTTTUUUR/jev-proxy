@@ -8,7 +8,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,16 +25,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
-use crate::config::{BashRead, GuardFallback, Mode, ModelPin, Settings, TuiField, TuiNotice};
+use crate::config::{Mode, ModelPin, Settings, TuiField, TuiNotice};
 use crate::egress::Egress;
 use crate::enforce::local_enforce;
 use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
-use crate::policy::{self, BashReadMode, ShellClass};
+use crate::policy;
 use crate::route::map_upstream;
 use crate::splice::splice_note;
 use crate::sse::{self, family, Family, Notice};
 use crate::state::{redact, RollingState};
-use crate::steer::{self, ProgressStep};
 use crate::workflow;
 use crate::MAX_BODY;
 
@@ -63,8 +62,6 @@ struct Inner {
     /// before the first worker turn reaches the proxy.
     worker_session: Mutex<Option<String>>,
     fallback_session: String,
-    judge_seq: AtomicU64,
-    judge_notify: Notify,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -113,8 +110,6 @@ impl ProxyApp {
                 pin_warned: Mutex::new(std::collections::HashSet::new()),
                 worker_session: Mutex::new(None),
                 fallback_session,
-                judge_seq: AtomicU64::new(0),
-                judge_notify: Notify::new(),
             }),
         })
     }
@@ -127,10 +122,6 @@ impl ProxyApp {
         Router::new()
             .route("/health", get(health))
             .route("/jev/config", get(jev_config))
-            .route("/jev/guard", post(jev_guard))
-            .route("/jev/progress", post(jev_progress))
-            .route("/jev/check", post(jev_check))
-            .route("/jev/finish", post(jev_finish))
             .route("/jev/pre-execute", post(jev_pre_execute))
             .route("/jev/triage", post(jev_triage))
             .route("/jev/requirements", post(jev_requirements))
@@ -149,11 +140,9 @@ impl ProxyApp {
     }
 
     pub fn seed_note(&self, note: impl Into<String>) {
+        // Same state-mutex ordering as the reset clear and the request take.
+        let _state = lock(&self.inner.state);
         *lock(&self.inner.pending_note) = Some(note.into());
-    }
-
-    pub fn seed_stop(&self) {
-        *lock(&self.inner.pending_enforce) = Some("premature");
     }
 
     /// Session id for stateless worker-model calls. Prefer the inbound
@@ -189,6 +178,10 @@ impl IntoResponse for JsonBody {
 }
 
 async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::response::Response {
+    let request_path = req.uri().path();
+    if request_path == "/jev" || request_path.starts_with("/jev/") {
+        return plain(StatusCode::NOT_FOUND, "unknown Jev endpoint");
+    }
     let method = req.method().clone();
     let path = req
         .uri()
@@ -221,12 +214,17 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
     } else {
         None
     };
-    if checkpoint {
+    // Consume a pending enforcement atomically with the state read: exactly
+    // one checkpoint request can carry a verdict, and a reset that bumps the
+    // epoch/clears the slot serializes on the same state mutex.
+    let pending = if checkpoint {
         let mut state = lock(&app.inner.state);
         state.observe(&body_text);
-    }
-    let pending = if checkpoint && app.inner.settings.mode == Mode::Enforce {
-        *lock(&app.inner.pending_enforce)
+        if app.inner.settings.mode == Mode::Enforce {
+            lock(&app.inner.pending_enforce).take()
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -240,7 +238,6 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
     }
     if app.inner.settings.mode == Mode::Enforce {
         if let Some(hit) = hit {
-            *lock(&app.inner.pending_enforce) = None;
             let detail = redact(&hit.detail);
             let (signals, tools) = {
                 let state = lock(&app.inner.state);
@@ -294,16 +291,25 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
 
     let mut forward = body.clone();
     if checkpoint && app.inner.settings.mode == Mode::Advisory {
-        let note = lock(&app.inner.pending_note).take();
+        // Take and restore under the state mutex: reset clears the slot under
+        // the same lock, so a pre-reset note cannot survive a reset.
+        let (note, epoch) = {
+            let state = lock(&app.inner.state);
+            (lock(&app.inner.pending_note).take(), state.workflow.epoch)
+        };
         if let Some(note) = note {
             match splice_note(&forward, &note) {
                 Ok(next) => forward = Bytes::from(next),
                 Err(_) => {
                     // The tail cannot take a user note yet. Keep it for the
-                    // next turn so the cached prefix stays valid.
-                    let mut slot = lock(&app.inner.pending_note);
-                    if slot.is_none() {
-                        *slot = Some(note);
+                    // next turn so the cached prefix stays valid, but only if
+                    // a reset has not replaced the session in the meantime.
+                    let state = lock(&app.inner.state);
+                    if state.workflow.epoch == epoch {
+                        let mut slot = lock(&app.inner.pending_note);
+                        if slot.is_none() {
+                            *slot = Some(note);
+                        }
                     }
                 }
             }
@@ -312,46 +318,19 @@ async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::respons
 
     // The judge shares the worker's proxy and must not delay ordinary chunks.
     // A chat SSE response waits for it only at the finish/DONE boundary so the
-    // badge can be inserted while the stream is still valid. A dirty enforce
-    // or advisory turn buffers that response so a premature stop can be
-    // replaced or reported before the client treats it as done.
+    // badge can be inserted while the stream is still valid.
     // `per_turn_judge = false` (the default) skips the background judge
-    // entirely: ordinary turns stream straight through with zero added
-    // latency and no drift/loop/premature noise. Only the deterministic
-    // enforce completion gate still buffers a dirty final stop.
-    let gate = checkpoint && completion_gate_armed(&app);
-    let judge_before = app.inner.judge_seq.load(Ordering::SeqCst);
+    // entirely: every turn, including a final stop after edits, streams
+    // straight through with zero added latency. Deterministic enforcement
+    // still runs on the request body before forwarding.
     let notice_rx = if checkpoint && app.inner.settings.per_turn_judge {
         let wants_badge = sse::wants_stream(&body)
             && family(&path) == Family::Chat
             && app.inner.settings.tui_notice != TuiNotice::Off;
-        spawn_judge(&app, checkpoint_name(&body_text), wants_badge || gate)
+        spawn_judge(&app, checkpoint_name(&body_text), wants_badge)
     } else {
         None
     };
-    if gate {
-        return match forward_gated(
-            &app,
-            method,
-            &path,
-            &headers,
-            forward,
-            notice_rx,
-            judge_before,
-            pin_notice,
-        )
-        .await
-        {
-            Ok(response) => response,
-            Err(err) => {
-                mark_model_ready(&app.inner);
-                plain(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("refusing direct egress: {}", redact(&err.to_string())),
-                )
-            }
-        };
-    }
     match forward_request(
         &app,
         method,
@@ -390,7 +369,8 @@ async fn forward_request(
     checkpoint: bool,
     pin_notice: Option<String>,
 ) -> anyhow::Result<axum::response::Response> {
-    let (origin, key) = route_for(&app.inner.settings, &body);
+    let (origin, key) =
+        route_for(&app.inner.settings, &body).map_err(|reason| anyhow::anyhow!("{reason}"))?;
     let url = map_upstream(origin, path);
     let mut builder = app.inner.egress.client().request(method, &url);
     for (name, value) in headers.iter() {
@@ -464,12 +444,13 @@ fn spawn_judge(
     {
         return None;
     }
-    let (snapshot, signals, tools) = {
+    let (snapshot, signals, tools, token) = {
         let state = lock(&app.inner.state);
         (
             state.render(app.inner.settings.state_cap_bytes),
             state.signals(),
             state.recent_tools(2),
+            state.workflow.result_token(),
         )
     };
     let (badge_tx, badge_rx) = if wants_badge {
@@ -483,14 +464,24 @@ fn spawn_judge(
     tokio::spawn(async move {
         let _guard = BusyGuard(&inner.busy);
         let verdict = judge::decide(&inner.egress, &inner.settings, &snapshot).await;
-        let action = apply_verdict(&inner, &verdict);
-        *lock(&inner.last_verdict) = Some(verdict.clone());
-        inner.judge_seq.fetch_add(1, Ordering::SeqCst);
-        inner.judge_notify.notify_one();
+        // The verdict describes the workflow state at spawn time. Apply it
+        // only while that state is still current: a reset or reaim that
+        // landed in flight must not inherit a callback written for the old
+        // goal. apply_verdict re-checks under the state mutex.
+        let applied = apply_verdict(&inner, &verdict, token);
+        let action = applied.unwrap_or(EffectiveAction::Continue);
+        // `last_verdict` is written by apply_verdict while it still holds the
+        // state mutex and the result token matches.
         // The first upstream chunk usually carries `model`. Wait until that
         // inspection, or a short bound, so the log line can record it.
         wait_model_seen(&inner).await;
-        let reason = verdict.detail.clone();
+        let stale_detail = "background verdict superseded by reset or reaim";
+        let detail = if applied.is_some() {
+            verdict.detail.as_str()
+        } else {
+            stale_detail
+        };
+        let reason = detail;
         let tool = tools.first().cloned().unwrap_or_default();
         inner.log_verdict(VerdictLog {
             checkpoint: &checkpoint,
@@ -504,14 +495,15 @@ fn spawn_judge(
             source: "jev",
             signals: &signals,
             tools: &tools,
-            detail: &verdict.detail,
+            detail,
             hook: "turn",
-            reason: &reason,
+            reason,
             target: "",
             tool: &tool,
         });
         if let Some(tx) = badge_tx {
-            let _ = tx.send(notice_for(&inner.settings, &verdict, action));
+            let notice = applied.and_then(|action| notice_for(&inner.settings, &verdict, action));
+            let _ = tx.send(notice);
         }
     });
     badge_rx
@@ -565,8 +557,20 @@ fn above_signal_floor(settings: &Settings, verdict: &Verdict) -> bool {
     }
 }
 
-fn apply_verdict(inner: &Inner, verdict: &Verdict) -> EffectiveAction {
-    match inner.settings.mode {
+fn apply_verdict(inner: &Inner, verdict: &Verdict, token: (u64, u64)) -> Option<EffectiveAction> {
+    // The workflow state and the pending slots share this lock, so a reset
+    // that clears pending state either happens before the epoch check (and
+    // the verdict is dropped) or after this call has applied it and released
+    // the lock. A stale verdict is never written into a fresh session.
+    let state = lock(&inner.state);
+    if !state.workflow.is_current(token) {
+        return None;
+    }
+    // Record the verdict under the same state lock: a reset that follows
+    // clears it while holding this lock, so a stale callback cannot
+    // resurrect it after the release.
+    *lock(&inner.last_verdict) = Some(verdict.clone());
+    let action = match inner.settings.mode {
         Mode::Shadow => EffectiveAction::Continue,
         Mode::Advisory => {
             let settings = &inner.settings;
@@ -577,12 +581,12 @@ fn apply_verdict(inner: &Inner, verdict: &Verdict) -> EffectiveAction {
             );
             let allowed = lock(&inner.advisory).allow(signal, settings.advisory_cooldown_turns);
             if !allowed {
-                return EffectiveAction::Continue;
+                return Some(EffectiveAction::Continue);
             }
             let Some(signal) = signal else {
-                return EffectiveAction::Continue;
+                return Some(EffectiveAction::Continue);
             };
-            let goal = lock(&inner.state).goal_hint(360);
+            let goal = state.goal_hint(360);
             let note = verdict.advisory_note(signal, &goal);
             let mut slot = lock(&inner.pending_note);
             if slot.is_none() {
@@ -597,12 +601,13 @@ fn apply_verdict(inner: &Inner, verdict: &Verdict) -> EffectiveAction {
             let hard =
                 verdict.hard_reason(inner.settings.stop_noul, inner.settings.loop_noul, false);
             let Some(reason) = hard else {
-                return EffectiveAction::Continue;
+                return Some(EffectiveAction::Continue);
             };
             *lock(&inner.pending_enforce) = Some(reason);
             EffectiveAction::Enforce
         }
-    }
+    };
+    Some(action)
 }
 
 fn is_checkpoint(path: &str, body: &[u8]) -> bool {
@@ -781,26 +786,35 @@ fn reject_unpinned_model(
     Ok(None)
 }
 
-fn route_for<'a>(settings: &'a Settings, body: &[u8]) -> (&'a str, &'a str) {
-    let slash = serde_json::from_slice::<Value>(body)
+fn route_for<'a>(settings: &'a Settings, body: &[u8]) -> Result<(&'a str, &'a str), String> {
+    let model = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|value| {
             value
                 .get("model")
                 .and_then(|item| item.as_str())
-                .map(|model| model.contains('/'))
-        })
-        .unwrap_or(false);
+                .map(str::to_string)
+        });
+    let slash = model.as_deref().is_some_and(|model| model.contains('/'));
     if slash {
-        (
+        // A slash id belongs to OpenRouter. The key is optional at boot (the
+        // worker route never needs it), so a missing key is a local request
+        // error here instead of a blank bearer token dialed upstream.
+        if settings.router_key.trim().is_empty() {
+            return Err(format!(
+                "model id `{}` routes to OpenRouter, but OPENROUTER_API_KEY is not configured",
+                model.as_deref().unwrap_or("unknown")
+            ));
+        }
+        Ok((
             settings.openrouter_origin.as_str(),
             settings.router_key.as_str(),
-        )
+        ))
     } else {
-        (
+        Ok((
             settings.worker_origin.as_str(),
             settings.worker_key.as_str(),
-        )
+        ))
     }
 }
 
@@ -859,29 +873,6 @@ async fn wait_model_seen(inner: &Inner) {
         }
     })
     .await;
-}
-
-fn inject_reasoning(bytes: Bytes, notices: &[String], stream: bool) -> Bytes {
-    if notices.is_empty() {
-        return bytes;
-    }
-    if stream {
-        let mut out = String::new();
-        for notice in notices {
-            out.push_str(&sse::reasoning_event(notice));
-        }
-        out.push_str(&String::from_utf8_lossy(&bytes));
-        return Bytes::from(out);
-    }
-    let Ok(mut value) = serde_json::from_slice::<Value>(&bytes) else {
-        return bytes;
-    };
-    let joined = notices.join("\n");
-    if let Some(message) = value.pointer_mut("/choices/0/message") {
-        message["reasoning_content"] = json!(joined);
-        return Bytes::from(value.to_string());
-    }
-    bytes
 }
 
 impl Inner {
@@ -994,709 +985,14 @@ struct LogLine<'a> {
     reasoning_effort: String,
 }
 
-fn completion_gate_armed(app: &ProxyApp) -> bool {
-    if app.inner.settings.mode == Mode::Shadow
-        || (app.inner.settings.mode == Mode::Advisory && !app.inner.settings.per_turn_judge)
-    {
-        return false;
-    }
-    let state = lock(&app.inner.state);
-    steer::completion_candidate(&state)
-}
-
-async fn wait_for_judge(inner: &Inner, before: u64) {
-    let budget = inner.settings.judge_timeout + Duration::from_millis(200);
-    let _ = tokio::time::timeout(budget, async {
-        loop {
-            let notified = inner.judge_notify.notified();
-            if inner.judge_seq.load(Ordering::SeqCst) > before {
-                return;
-            }
-            notified.await;
-        }
-    })
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn forward_gated(
-    app: &ProxyApp,
-    method: Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-    notice_rx: Option<oneshot::Receiver<Option<Notice>>>,
-    judge_before: u64,
-    pin_notice: Option<String>,
-) -> anyhow::Result<axum::response::Response> {
-    let stream = sse::wants_stream(&body);
-    let (origin, key) = route_for(&app.inner.settings, &body);
-    let url = map_upstream(origin, path);
-    let mut builder = app.inner.egress.client().request(method, &url);
-    for (name, value) in headers.iter() {
-        if forward_request_header(name) {
-            builder = builder.header(name, value);
-        }
-    }
-    let auth = format!("Bearer {key}");
-    builder = builder.header("authorization", auth);
-    builder = builder.body(body);
-    let upstream = builder.send().await?;
-    let status = upstream.status();
-    let upstream_headers = upstream.headers().clone();
-    let bytes = upstream.bytes().await?;
-    note_upstream_model(&app.inner, &bytes);
-    mark_model_ready(&app.inner);
-    if !status.is_success() || bytes.len() > 8 * 1024 * 1024 {
-        return passthrough(status, &upstream_headers, bytes);
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let (final_stop, has_tools) = classify_response(&text);
-    // With `per_turn_judge = false` no background verdict exists. The
-    // deterministic completion gate below still replaces a dirty final stop
-    // in `enforce`; otherwise the response streams through untouched.
-    let verdict = if app.inner.settings.per_turn_judge {
-        wait_for_judge(&app.inner, judge_before).await;
-        let answered = app.inner.judge_seq.load(Ordering::SeqCst) > judge_before;
-        if answered {
-            lock(&app.inner.last_verdict).as_ref().cloned()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let premature = verdict
-        .as_ref()
-        .filter(|item| !item.unavailable)
-        .map(|item| item.premature_noul);
-    let instruction = {
-        let state = lock(&app.inner.state);
-        steer::intercept_stop(
-            &state,
-            app.inner.settings.mode,
-            premature,
-            app.inner.settings.stop_noul,
-            final_stop && !has_tools,
-        )
-    };
-    if let Some(ref instruction) = instruction {
-        if app.inner.settings.mode == Mode::Enforce {
-            {
-                let mut pending = lock(&app.inner.pending_enforce);
-                if *pending == Some("premature") {
-                    *pending = None;
-                }
-            }
-            let raw = verdict
-                .as_ref()
-                .map(|item| item.action.as_str())
-                .unwrap_or("local");
-            let loop_n = verdict.as_ref().map(|item| item.loop_noul).unwrap_or(0.0);
-            let drift_n = verdict.as_ref().map(|item| item.drift_noul).unwrap_or(0.0);
-            let premature_n = verdict
-                .as_ref()
-                .map(|item| item.premature_noul)
-                .unwrap_or(0.0);
-            log_hook(
-                app,
-                "turn",
-                "completion-gate",
-                raw,
-                "premature",
-                "enforce",
-                "local",
-                instruction,
-                "",
-                "",
-                loop_n,
-                drift_n,
-                premature_n,
-            );
-            let notice = Notice {
-                action: "enforce",
-                raw_action: raw.to_string(),
-                loop_noul: loop_n,
-                drift_noul: drift_n,
-                premature_noul: premature_n,
-                reason: Some("premature".to_string()),
-            };
-            let header = notice.badge();
-            let rendered = format!("{header}\n\n{instruction}");
-            let reasoning = (app.inner.settings.tui_field == TuiField::Reasoning).then_some(header);
-            return Ok(sse::synthetic(
-                family(path),
-                &rendered,
-                reasoning.as_deref(),
-                stream,
-            ));
-        }
-    } else if has_tools {
-        let mut pending = lock(&app.inner.pending_enforce);
-        if *pending == Some("premature") {
-            *pending = None;
-        }
-    }
-    let mut bytes = bytes;
-    if let Some(pin) = pin_notice {
-        bytes = inject_reasoning(bytes, std::slice::from_ref(&pin), stream);
-    }
-    if let Some(receiver) = notice_rx {
-        let stream =
-            futures_util::stream::iter(std::iter::once(Ok::<Bytes, std::io::Error>(bytes)));
-        let body = Body::from_stream(sse::with_notice(
-            stream,
-            receiver,
-            app.inner.settings.tui_field,
-        ));
-        return passthrough_body(status, &upstream_headers, body);
-    }
-    passthrough(status, &upstream_headers, bytes)
-}
-
-fn passthrough(
-    status: StatusCode,
-    headers: &HeaderMap,
-    bytes: Bytes,
-) -> anyhow::Result<axum::response::Response> {
-    passthrough_body(status, headers, Body::from(bytes))
-}
-
-fn passthrough_body(
-    status: StatusCode,
-    headers: &HeaderMap,
-    body: Body,
-) -> anyhow::Result<axum::response::Response> {
-    let mut response = axum::response::Response::builder().status(status);
-    if let Some(out) = response.headers_mut() {
-        for (name, value) in headers.iter() {
-            if forward_response_header(name) {
-                out.append(name, value.clone());
-            }
-        }
-    }
-    Ok(response.body(body)?)
-}
-
-fn classify_response(body: &str) -> (bool, bool) {
-    let mut final_stop = false;
-    let mut has_tools = false;
-    let mut saw = false;
-    for event in body.split("\n\n") {
-        let Some(data) = event.lines().rev().find_map(|line| {
-            let line = line.trim().trim_end_matches('\r');
-            line.strip_prefix("data:").map(str::trim)
-        }) else {
-            continue;
-        };
-        if data == "[DONE]" {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_str::<Value>(data) {
-            saw = true;
-            note_response(&value, &mut final_stop, &mut has_tools);
-        }
-    }
-    if !saw {
-        if let Ok(value) = serde_json::from_str::<Value>(body) {
-            note_response(&value, &mut final_stop, &mut has_tools);
-        }
-    }
-    (final_stop, has_tools)
-}
-
-fn note_response(value: &Value, final_stop: &mut bool, has_tools: &mut bool) {
-    if value.get("tool_calls").is_some() || value.get("tool_use").is_some() {
-        *has_tools = true;
-    }
-    if let Some(choices) = value.get("choices").and_then(|item| item.as_array()) {
-        for choice in choices {
-            match choice.get("finish_reason").and_then(|item| item.as_str()) {
-                Some("stop") => *final_stop = true,
-                Some("tool_calls") => *has_tools = true,
-                _ => {}
-            }
-            if choice.pointer("/delta/tool_calls").is_some()
-                || choice.pointer("/message/tool_calls").is_some()
-            {
-                *has_tools = true;
-            }
-        }
-    }
-    match value.get("stop_reason").and_then(|item| item.as_str()) {
-        Some("end_turn") => *final_stop = true,
-        Some("tool_use") => *has_tools = true,
-        _ => {}
-    }
-    if let Some(content) = value.get("content").and_then(|item| item.as_array()) {
-        for block in content {
-            if block.get("type").and_then(|item| item.as_str()) == Some("tool_use") {
-                *has_tools = true;
-            }
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct GuardBody {
-    #[serde(default)]
-    tool: String,
-    #[serde(default)]
-    command: String,
-    #[serde(default)]
-    args: Value,
-    #[serde(default)]
-    workspace: String,
-    #[serde(default)]
-    available: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ProgressBody {
-    #[serde(default)]
-    tool: String,
-    #[serde(default)]
-    target: String,
-    #[serde(default)]
-    command: String,
-    #[serde(default)]
-    range: String,
-    #[serde(default)]
-    objective: String,
-    #[serde(default = "default_true")]
-    exit_ok: bool,
-    #[serde(default)]
-    mutated: bool,
-    #[serde(default)]
-    workspace: String,
-}
-
-#[derive(Deserialize)]
-struct CheckBody {
-    #[serde(default)]
-    claim: String,
-    #[serde(default = "default_claim_kind")]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-struct FinishBody {
-    #[serde(default = "default_stop")]
-    finish_reason: String,
-    #[serde(default)]
-    has_tool_calls: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_claim_kind() -> String {
-    "claim".to_string()
-}
-
-fn default_stop() -> String {
-    "stop".to_string()
-}
-
 async fn jev_config(State(app): State<ProxyApp>) -> impl IntoResponse {
     Json(json!({
-        "enable_jev_tool": app.inner.settings.enable_jev_tool,
-        "pre_exec_bash_read": app.inner.settings.pre_exec_bash_read.to_string(),
-        "guard_fallback": app.inner.settings.guard_fallback.to_string(),
         "mode": app.inner.settings.mode.to_string(),
         "workflow_mode": app.inner.settings.workflow_mode.to_string(),
         "per_turn_judge": app.inner.settings.per_turn_judge,
         "enable_consult_tool": app.inner.settings.enable_consult_tool,
         "enable_doc_tools": app.inner.settings.enable_doc_tools,
     }))
-}
-
-async fn jev_guard(
-    State(app): State<ProxyApp>,
-    Json(req): Json<GuardBody>,
-) -> axum::response::Response {
-    let subject = guard_subject(&req);
-    let shell = policy::is_shell_tool(&req.tool) || !req.command.trim().is_empty();
-    if !shell || subject.is_empty() {
-        return Json(guard_json(
-            "allow", "", None, "local", "continue", "none", 0.0, 0.0, 0.0,
-        ))
-        .into_response();
-    }
-    let available: Vec<&str> = req.available.iter().map(String::as_str).collect();
-    let workspace = if req.workspace.trim().is_empty() {
-        None
-    } else {
-        Some(req.workspace.as_str())
-    };
-    let class = policy::classify_shell(
-        &subject,
-        workspace,
-        &available,
-        bash_mode(app.inner.settings.pre_exec_bash_read),
-    );
-    let tool = if req.tool.is_empty() {
-        "bash".to_string()
-    } else {
-        req.tool.clone()
-    };
-    let target = compact_target(&subject, &tool);
-    match class {
-        ShellClass::Hard { reason } => {
-            log_hook(
-                &app,
-                "pre-execute",
-                "guard",
-                "local",
-                "safety",
-                "deny",
-                "local",
-                &reason,
-                &target,
-                &tool,
-                0.0,
-                0.0,
-                0.0,
-            );
-            Json(guard_json(
-                "deny", &reason, None, "local", "local", "safety", 0.0, 0.0, 0.0,
-            ))
-            .into_response()
-        }
-        ShellClass::BashRead { reason } => match app.inner.settings.pre_exec_bash_read {
-            BashRead::Block => {
-                log_hook(
-                    &app,
-                    "pre-execute",
-                    "guard",
-                    "bash-read",
-                    "discipline",
-                    "deny",
-                    "local",
-                    &reason,
-                    &target,
-                    &tool,
-                    0.0,
-                    0.0,
-                    0.0,
-                );
-                Json(guard_json(
-                    "deny",
-                    &reason,
-                    None,
-                    "local",
-                    "bash-read",
-                    "discipline",
-                    0.0,
-                    0.0,
-                    0.0,
-                ))
-                .into_response()
-            }
-            BashRead::Warn => {
-                log_hook(
-                    &app,
-                    "pre-execute",
-                    "guard",
-                    "bash-read",
-                    "discipline",
-                    "warn",
-                    "local",
-                    &reason,
-                    &target,
-                    &tool,
-                    0.0,
-                    0.0,
-                    0.0,
-                );
-                Json(guard_json(
-                    "warn",
-                    &reason,
-                    Some(&reason),
-                    "local",
-                    "bash-read",
-                    "discipline",
-                    0.0,
-                    0.0,
-                    0.0,
-                ))
-                .into_response()
-            }
-            BashRead::Off => Json(guard_json(
-                "allow", "", None, "local", "continue", "none", 0.0, 0.0, 0.0,
-            ))
-            .into_response(),
-        },
-        ShellClass::Risky { kind } => risky_guard(&app, &subject, &tool, &target, kind).await,
-        ShellClass::Benign => Json(guard_json(
-            "allow", "", None, "local", "continue", "none", 0.0, 0.0, 0.0,
-        ))
-        .into_response(),
-    }
-}
-
-async fn risky_guard(
-    app: &ProxyApp,
-    subject: &str,
-    tool: &str,
-    target: &str,
-    kind: &str,
-) -> axum::response::Response {
-    let guidance = policy::risky_guidance(kind);
-    let state = json!({
-        "kind": "pre-execute",
-        "tool": tool,
-        "risk": kind,
-        "command": redact(&clip_bytes(subject, 500)),
-        "guidance": &guidance,
-    });
-    let verdict = judge::decide_timeout(
-        &app.inner.egress,
-        &app.inner.settings,
-        &state.to_string(),
-        app.inner.settings.guard_timeout,
-    )
-    .await;
-    if verdict.unavailable {
-        let closed = app.inner.settings.guard_fallback == GuardFallback::FailClosed;
-        let action = if closed { "deny" } else { "allow" };
-        let reason = if closed {
-            "Semantic check unavailable (judge timeout or error). fail_closed denies this risky command. Retry, or use a safer in-workspace tool."
-        } else {
-            "Semantic check unavailable; fail_open allows this non-blacklisted command."
-        };
-        log_hook(
-            app,
-            "pre-execute",
-            "guard",
-            "unavailable",
-            "fallback",
-            action,
-            "fallback",
-            reason,
-            target,
-            tool,
-            0.0,
-            0.0,
-            0.0,
-        );
-        return Json(guard_json(
-            action,
-            reason,
-            None,
-            "fallback",
-            "unavailable",
-            "fallback",
-            0.0,
-            0.0,
-            0.0,
-        ))
-        .into_response();
-    }
-    let reason = clip_bytes(&format!("{guidance} {}", verdict.detail), 2000);
-    match verdict.action.as_str() {
-        "stop" => {
-            log_hook(
-                app,
-                "pre-execute",
-                "guard",
-                &verdict.action,
-                kind,
-                "deny",
-                "jev",
-                &reason,
-                target,
-                tool,
-                verdict.loop_noul,
-                verdict.drift_noul,
-                verdict.premature_noul,
-            );
-            Json(guard_json(
-                "deny",
-                &reason,
-                None,
-                "jev",
-                &verdict.action,
-                kind,
-                verdict.loop_noul,
-                verdict.drift_noul,
-                verdict.premature_noul,
-            ))
-            .into_response()
-        }
-        "advise" => {
-            log_hook(
-                app,
-                "pre-execute",
-                "guard",
-                &verdict.action,
-                kind,
-                "warn",
-                "jev",
-                &reason,
-                target,
-                tool,
-                verdict.loop_noul,
-                verdict.drift_noul,
-                verdict.premature_noul,
-            );
-            Json(guard_json(
-                "warn",
-                &reason,
-                Some(&reason),
-                "jev",
-                &verdict.action,
-                kind,
-                verdict.loop_noul,
-                verdict.drift_noul,
-                verdict.premature_noul,
-            ))
-            .into_response()
-        }
-        _ => Json(guard_json(
-            "allow",
-            "",
-            None,
-            "jev",
-            &verdict.action,
-            "none",
-            verdict.loop_noul,
-            verdict.drift_noul,
-            verdict.premature_noul,
-        ))
-        .into_response(),
-    }
-}
-
-async fn jev_progress(
-    State(app): State<ProxyApp>,
-    Json(req): Json<ProgressBody>,
-) -> impl IntoResponse {
-    let step = ProgressStep {
-        tool: req.tool.clone(),
-        target: req.target.clone(),
-        command: req.command.clone(),
-        range: req.range.clone(),
-        objective: req.objective,
-        exit_ok: req.exit_ok,
-        mutated: req.mutated,
-        workspace: req.workspace,
-    };
-    let steer = {
-        let mut state = lock(&app.inner.state);
-        steer::record_progress(
-            &mut state,
-            &step,
-            app.inner.settings.advisory_cooldown_turns,
-            app.inner.settings.read_only_streak_turns,
-        )
-    };
-    let Some(steer) = steer else {
-        return Json(json!({"steer": null, "signal": null}));
-    };
-    log_hook(
-        &app,
-        "post-execute",
-        "progress",
-        "local",
-        &steer.signal,
-        "steer",
-        "local",
-        &steer.text,
-        &clip_bytes(&req.target, 160),
-        &req.tool,
-        0.0,
-        0.0,
-        0.0,
-    );
-    Json(json!({"steer": steer.text, "signal": steer.signal}))
-}
-
-async fn jev_check(State(app): State<ProxyApp>, Json(req): Json<CheckBody>) -> impl IntoResponse {
-    if !app.inner.settings.enable_jev_tool {
-        return (StatusCode::FORBIDDEN, "jev_check is disabled").into_response();
-    }
-    if req.claim.len() > 4096 {
-        return (StatusCode::BAD_REQUEST, "claim exceeds 4096 bytes").into_response();
-    }
-    let objective = lock(&app.inner.state).goal_text().to_string();
-    let kind = clip_bytes(&req.kind, 32);
-    let verdict = judge::ask_check(
-        &app.inner.egress,
-        &app.inner.settings,
-        &objective,
-        &req.claim,
-        &kind,
-        app.inner.settings.guard_timeout,
-    )
-    .await;
-    let reason = clip_bytes(&verdict.reason, 4000);
-    log_hook(
-        &app,
-        "jev-check",
-        "check",
-        &verdict.verdict,
-        "check",
-        &verdict.verdict,
-        "jev",
-        &reason,
-        &kind,
-        "jev_check",
-        0.0,
-        0.0,
-        0.0,
-    );
-    Json(json!({"verdict": verdict.verdict, "reason": reason})).into_response()
-}
-
-async fn jev_finish(State(app): State<ProxyApp>, Json(req): Json<FinishBody>) -> impl IntoResponse {
-    let verdict = lock(&app.inner.last_verdict).as_ref().cloned();
-    let premature = verdict
-        .as_ref()
-        .filter(|item| !item.unavailable)
-        .map(|item| item.premature_noul);
-    let instruction = {
-        let state = lock(&app.inner.state);
-        steer::intercept_stop(
-            &state,
-            app.inner.settings.mode,
-            premature,
-            app.inner.settings.stop_noul,
-            req.finish_reason == "stop" && !req.has_tool_calls,
-        )
-    };
-    if let Some(instruction) = instruction {
-        return finish_response(&app, verdict.as_ref(), &instruction);
-    }
-    Json(json!({"intercept": false, "instruction": ""}))
-}
-
-fn finish_response(app: &ProxyApp, verdict: Option<&Verdict>, instruction: &str) -> Json<Value> {
-    let loop_n = verdict.map(|item| item.loop_noul).unwrap_or(0.0);
-    let drift_n = verdict.map(|item| item.drift_noul).unwrap_or(0.0);
-    let premature_n = verdict.map(|item| item.premature_noul).unwrap_or(0.0);
-    let action = match app.inner.settings.mode {
-        Mode::Enforce => "enforce",
-        Mode::Advisory => "advisory",
-        Mode::Shadow => "continue",
-    };
-    log_hook(
-        app,
-        "turn",
-        "completion-gate",
-        verdict.map(|item| item.action.as_str()).unwrap_or("local"),
-        "premature",
-        action,
-        "local",
-        instruction,
-        "",
-        "",
-        loop_n,
-        drift_n,
-        premature_n,
-    );
-    Json(json!({"intercept": true, "instruction": instruction}))
 }
 
 #[derive(Deserialize)]
@@ -1793,17 +1089,17 @@ async fn jev_triage(
         )
             .into_response();
     }
-    let (pinned, epoch) = {
+    let (pinned, token) = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
         let pinned = if state.workflow.pinned_prompt.is_empty() {
-            clip_bytes(req.task_summary.trim(), 8000)
+            workflow::pin_goal(req.task_summary.trim())
         } else {
             state.workflow.pinned_prompt.clone()
         };
-        (pinned, state.workflow.epoch)
+        (pinned, state.workflow.result_token())
     };
     let judged = workflow::judge_triage(
         &app.inner.egress,
@@ -1824,10 +1120,10 @@ async fn jev_triage(
     };
     let (classification, feedback, stage) = {
         let mut state = lock(&app.inner.state);
-        if state.workflow.epoch != epoch {
+        if !state.workflow.is_current(token) {
             (
                 "staged".to_string(),
-                "triage result superseded by goal reset or reaim".to_string(),
+                "triage result superseded by a concurrent workflow transition or reset".to_string(),
                 state.workflow.stage.as_str(),
             )
         } else {
@@ -1886,12 +1182,12 @@ async fn jev_course_check(
         )
             .into_response();
     }
-    let (snapshot, epoch) = {
+    let (snapshot, token) = {
         let mut state = lock(&app.inner.state);
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        (state.workflow.clone(), state.workflow.epoch)
+        (state.workflow.clone(), state.workflow.result_token())
     };
     let judged = workflow::judge_course(
         &app.inner.egress,
@@ -1904,10 +1200,11 @@ async fn jev_course_check(
     let (aligned, feedback, steer, stage) = match judged {
         Ok((aligned, feedback)) => {
             let mut state = lock(&app.inner.state);
-            if state.workflow.epoch != epoch {
+            if !state.workflow.is_current(token) {
                 (
                     true,
-                    "course check superseded by goal reset or reaim".to_string(),
+                    "course check superseded by a concurrent workflow transition or reset"
+                        .to_string(),
                     None,
                     state.workflow.stage.as_str(),
                 )
@@ -1977,6 +1274,12 @@ async fn jev_reaim(
     let (stage, pinned) = {
         let mut state = lock(&app.inner.state);
         workflow::note_reaim(&mut state.workflow, req.new_goal.trim());
+        // A reaim bumps the epoch, so a verdict from the old goal is stale.
+        // Drop the slots it could still feed, under the state mutex.
+        *lock(&app.inner.pending_note) = None;
+        *lock(&app.inner.pending_enforce) = None;
+        *lock(&app.inner.last_verdict) = None;
+        *lock(&app.inner.advisory) = AdvisoryGate::default();
         (
             state.workflow.stage.as_str(),
             state.workflow.pinned_prompt.clone(),
@@ -2146,7 +1449,19 @@ async fn doc_review(
     .await;
     let (verdict, summary, findings) = match reviewed {
         Ok(parsed) => (parsed.verdict, parsed.summary, parsed.findings),
-        Err(err) => (
+        Err(workflow::ReviewError::InvalidVerdict(err)) => (
+            "FAIL".to_string(),
+            format!("{checkpoint} returned an invalid verdict"),
+            vec![workflow::Finding {
+                requirement: "document review".to_string(),
+                category: "unverified".to_string(),
+                detail: redact(&err),
+                required_fix:
+                    "Repeat the review or verify the excerpt against the requirements manually."
+                        .to_string(),
+            }],
+        ),
+        Err(workflow::ReviewError::Unavailable(err)) => (
             "PASS".to_string(),
             format!("{checkpoint} unavailable ({err}); failing open"),
             Vec::new(),
@@ -2228,12 +1543,19 @@ async fn jev_requirements(
     if text.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "requirements must not be empty").into_response();
     }
-    if text.len() > 16384 {
-        return (StatusCode::BAD_REQUEST, "requirements exceed 16384 bytes").into_response();
+    if text.len() > workflow::DOCUMENT_MAX_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("requirements exceed {} bytes", workflow::DOCUMENT_MAX_BYTES),
+        )
+            .into_response();
     }
-    let (pinned, epoch) = {
+    let (pinned, token) = {
         let state = lock(&app.inner.state);
-        (state.workflow.pinned_prompt.clone(), state.workflow.epoch)
+        (
+            state.workflow.pinned_prompt.clone(),
+            state.workflow.result_token(),
+        )
     };
     let judged = workflow::judge_approved(
         &app.inner.egress,
@@ -2251,10 +1573,11 @@ async fn jev_requirements(
     };
     let (approved, feedback, stage) = {
         let mut state = lock(&app.inner.state);
-        if state.workflow.epoch != epoch {
+        if !state.workflow.is_current(token) {
             (
                 false,
-                "requirements review superseded by goal reset or reaim".to_string(),
+                "requirements review superseded by a concurrent workflow transition or reset"
+                    .to_string(),
                 state.workflow.stage.as_str(),
             )
         } else {
@@ -2293,19 +1616,35 @@ async fn jev_plan(
     if req.plan.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "plan must not be empty").into_response();
     }
-    if req.plan.len() > 16384 {
-        return (StatusCode::BAD_REQUEST, "plan exceeds 16384 bytes").into_response();
+    if req.plan.len() > workflow::DOCUMENT_MAX_BYTES {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("plan exceeds {} bytes", workflow::DOCUMENT_MAX_BYTES),
+        )
+            .into_response();
     }
-    let (pinned, requirements, epoch) = {
+    let (pinned, requirements, token) = {
         let state = lock(&app.inner.state);
+        let stage = state.workflow.stage;
+        let requirements = state
+            .workflow
+            .approved_requirements
+            .as_deref()
+            .filter(|text| !text.trim().is_empty());
+        if stage != workflow::Stage::Plan || requirements.is_none() {
+            return (
+                StatusCode::CONFLICT,
+                format!(
+                    "plan review requires stage plan and approved requirements (current stage: {}). Submit jev_requirements first and wait for stage plan.",
+                    stage.as_str()
+                ),
+            )
+                .into_response();
+        }
         (
             state.workflow.pinned_prompt.clone(),
-            state
-                .workflow
-                .approved_requirements
-                .clone()
-                .unwrap_or_default(),
-            state.workflow.epoch,
+            requirements.unwrap_or_default().to_string(),
+            state.workflow.result_token(),
         )
     };
     let judged = workflow::judge_approved(
@@ -2324,10 +1663,10 @@ async fn jev_plan(
     };
     let (approved, feedback, stage) = {
         let mut state = lock(&app.inner.state);
-        if state.workflow.epoch != epoch {
+        if !state.workflow.is_current(token) {
             (
                 false,
-                "plan review superseded by goal reset or reaim".to_string(),
+                "plan review superseded by a concurrent workflow transition or reset".to_string(),
                 state.workflow.stage.as_str(),
             )
         } else {
@@ -2438,6 +1777,12 @@ async fn jev_control(
         let applied = workflow::control(&mut state.workflow, &req.command);
         if applied == "reset" {
             state.reset_session();
+            // Clear under the same state mutex the request path uses to take
+            // them, so a pre-reset verdict cannot be consumed afterwards.
+            *lock(&app.inner.pending_note) = None;
+            *lock(&app.inner.pending_enforce) = None;
+            *lock(&app.inner.last_verdict) = None;
+            *lock(&app.inner.advisory) = AdvisoryGate::default();
         }
         (
             applied,
@@ -2447,12 +1792,6 @@ async fn jev_control(
             state.workflow.dirty_since_last_verification,
         )
     };
-    if applied == "reset" {
-        *lock(&app.inner.pending_note) = None;
-        *lock(&app.inner.pending_enforce) = None;
-        *lock(&app.inner.last_verdict) = None;
-        *lock(&app.inner.advisory) = AdvisoryGate::default();
-    }
     Json(json!({
         "command": applied,
         "stage": stage,
@@ -2497,68 +1836,6 @@ fn token_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= usize::from(a ^ b);
     }
     diff == 0
-}
-
-fn guard_subject(req: &GuardBody) -> String {
-    let command = req.command.trim();
-    if !command.is_empty() {
-        return command.to_string();
-    }
-    policy::command_from_args(&req.tool, &req.args)
-}
-
-fn bash_mode(mode: BashRead) -> BashReadMode {
-    match mode {
-        BashRead::Off => BashReadMode::Off,
-        BashRead::Warn => BashReadMode::Warn,
-        BashRead::Block => BashReadMode::Block,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn guard_json(
-    action: &str,
-    reason: &str,
-    steering: Option<&str>,
-    source: &str,
-    raw_action: &str,
-    dominant: &str,
-    loop_n: f64,
-    drift_n: f64,
-    premature_n: f64,
-) -> Value {
-    json!({
-        "action": action,
-        "reason": clip_bytes(reason, 2000),
-        "steering": steering.map(|text| clip_bytes(text, 2000)),
-        "source": source,
-        "raw_action": raw_action,
-        "dominant_signal": dominant,
-        "scores": {"loop": loop_n, "drift": drift_n, "premature": premature_n},
-    })
-}
-
-fn compact_target(command: &str, tool: &str) -> String {
-    let lower = command.to_ascii_lowercase();
-    if lower.contains("api-key")
-        || lower.contains("api_key")
-        || lower.contains(".ssh")
-        || lower.contains("sing-box")
-        || prints_secret_hint(&lower)
-    {
-        return tool.to_string();
-    }
-    clip_bytes(
-        &command.split_whitespace().collect::<Vec<_>>().join(" "),
-        120,
-    )
-}
-
-fn prints_secret_hint(lower: &str) -> bool {
-    lower.contains("api_key")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("password")
 }
 
 #[allow(clippy::too_many_arguments)]
