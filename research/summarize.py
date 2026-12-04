@@ -1,4 +1,9 @@
-"""Aggregate DSH and Jev evidence locally. Outputs counts, never tool payloads."""
+"""Aggregate DSH and Jev evidence locally. Outputs counts, never tool payloads.
+
+`completed` is a lifecycle count: the turn ended without an abort or error. It
+does not mean the turn was correct. The journals carry no correctness oracle.
+"""
+
 import argparse
 from collections import Counter
 import json
@@ -7,6 +12,40 @@ import re
 import subprocess
 
 CHECK = re.compile(r"\b(cargo (check|test|clippy)|pytest|npm (test|run (test|check))|go test|nix flake check)\b")
+INFRASTRUCTURE_ERROR_CODES = frozenset(
+    {
+        "AUTH",
+        "MISSING_CREDENTIAL",
+        "SERVER",
+        "TIMEOUT",
+        "TRANSPORT",
+        "STREAM_CLOSED",
+        "RATE_LIMIT",
+        "EMPTY_RESPONSE",
+    }
+)
+
+
+def classify_turn_end(data):
+    """Return the counter names for one `turn/end` data object."""
+    reason = data.get("reason")
+    if not isinstance(reason, dict):
+        return ()
+    kind = reason.get("kind")
+    if kind == "completed":
+        return ("completed",)
+    if kind == "aborted":
+        nested = reason.get("reason")
+        nested_kind = nested.get("kind") if isinstance(nested, dict) else None
+        return ("aborted", "abort_user" if nested_kind == "user" else "abort_other")
+    if kind == "error":
+        error = reason.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        infrastructure = isinstance(code, str) and (
+            code in INFRASTRUCTURE_ERROR_CODES or code.startswith("HTTP_")
+        )
+        return ("error", "error_infrastructure" if infrastructure else "error_other")
+    return ()
 
 
 def sessions(directory):
@@ -57,10 +96,10 @@ def sessions(directory):
                         elif name == "bash" and CHECK.search(str(args.get("command", ""))):
                             checked = True
                 elif kind == "turn/end":
-                    reason = data.get("reason", {}).get("kind", "")
-                    if reason in ("aborted", "completed", "error"):
-                        counts[reason] += 1
-                    if reason == "completed" and dirty:
+                    turn_end_counters = classify_turn_end(data)
+                    for counter in turn_end_counters:
+                        counts[counter] += 1
+                    if "completed" in turn_end_counters and dirty:
                         counts["completed_with_edit"] += 1
                         counts["completed_with_edit_and_check_pattern"] += int(checked)
                 elif kind == "assistant/message":

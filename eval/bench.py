@@ -5,15 +5,14 @@ four arms on the same tasks, model, and time budget. When OPENCODE_GO_API_KEY
 is unset, live reads ~/.config/dsh/opencode-go-api-key the same way dsh-jev
 does and never prints the token.
 
-- direct: dsh with no jev-proxy and no Jev bridge. The patch does not rewrite
-  opencode-go.baseURL, so this is direct only when the headless profile's
-  catalog URL is already the provider.
+- direct: dsh with no jev-proxy and no Jev bridge. The overlay supplies the
+  OpenCode Go catalog base URL.
 - transparent: the candidate proxy in shadow mode, workflow off, pin off, and
   no bridge. The hop still observes the body. It does not rewrite it.
-- previous: the baseline proxy plus the bridge, adaptive checks off, and
-  verification reminders off.
-- adaptive: the candidate proxy plus the bridge, adaptive checks on, and
-  verification reminders on.
+- previous: the baseline proxy plus the bridge in staged mode, with adaptive
+  checks and verification reminders off.
+- adaptive: the candidate proxy plus the bridge in staged mode, with adaptive
+  checks and verification reminders on.
 
 Reasoning-note correlation lives in research/reasoning_signals.py. It is not
 a fifth live arm: the notes are not forwarded to Jev and are not injected
@@ -263,6 +262,7 @@ def proxy_config(arm):
         'mode = "shadow"\n'
         'per_turn_judge = false\n'
         'tui_notice = "off"\n'
+        'workflow_mode = "staged"\n'
         'expected_worker_model = "deepseek-v4.1-flash"\n'
         'enforce_pinned_model = "block"\n'
         f'{adaptive}'

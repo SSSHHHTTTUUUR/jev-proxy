@@ -1,7 +1,5 @@
-// Runtime check for the installed proxy and the current jev-bridge.
-// Reads the OpenCode Go token from the dsh-jev file and does not print it.
-// A short headless turn then shows whether DSH actually calls turn-stopping
-// and release with session headers. Protocol checks do not need that turn.
+// Runtime check for the proxy, bridge, and installed DSH headless profile.
+// --offline runs the worker against a loopback SSE fixture without credentials.
 
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -13,13 +11,14 @@ import { pathToFileURL } from "node:url";
 const proxyBin = process.argv[2];
 const bridgePath = process.argv[3];
 const dshBin = process.argv[4];
-if (!proxyBin || !bridgePath || !dshBin) {
-  console.error("usage: runtime_probe.mjs <jev-proxy> <jev-bridge.mjs> <dsh>");
+const offline = process.argv[5] === "--offline";
+if (!proxyBin || !bridgePath || !dshBin || (process.argv[5] && !offline)) {
+  console.error("usage: runtime_probe.mjs <jev-proxy> <jev-bridge.mjs> <dsh> [--offline]");
   process.exit(2);
 }
 
 const keyPath = join(homedir(), ".config/dsh/opencode-go-api-key");
-const key = readFileSync(keyPath, "utf8").trim();
+const key = offline ? "probe-worker-token" : readFileSync(keyPath, "utf8").trim();
 if (!key || /\s/.test(key)) {
   console.error("OpenCode Go credential file is missing or is not a single token");
   process.exit(2);
@@ -33,11 +32,61 @@ const token = "probe-control-token";
 const tokenFile = join(root, "control");
 const portFile = join(root, "port");
 const configFile = join(root, "proxy.toml");
+const probeFile = "runtime-probe.txt";
+const probeText = "Jev runtime probe fixture";
+const probeReasoning = "Fixture reasoning across a tool call";
+const wire = [];
+let unexpectedUpstream = 0;
+writeFileSync(join(root, probeFile), probeText);
+const upstream = offline ? createServer(async (request, response) => {
+  if (request.method !== "POST" || request.url !== "http://worker.invalid/v1/chat/completions") {
+    if (request.url) unexpectedUpstream++;
+    response.writeHead(404).end();
+    return;
+  }
+  const chunks = [];
+  for await (const chunk of request) chunks.push(chunk);
+  const rawBody = Buffer.concat(chunks);
+  const body = JSON.parse(rawBody.toString("utf8"));
+  const hasRead = body.tools?.some((tool) => tool.function?.name === "read");
+  const result = body.messages?.find((message) => message.role === "tool" && message.tool_call_id === "probe-read");
+  if (hasRead) wire.push({
+    tools: body.tools.map((tool) => tool.function?.name),
+    catalogBytes: Buffer.byteLength(JSON.stringify(body.tools)),
+    requestBytes: rawBody.length,
+  });
+  const call = {
+    index: 0, id: "probe-read", type: "function",
+    function: { name: "read", arguments: JSON.stringify({ file_path: probeFile }) },
+  };
+  const delta = hasRead && !result
+    ? { role: "assistant", reasoning_content: probeReasoning, tool_calls: [call] }
+    : { role: "assistant", content: result ? "pong" : "Runtime probe" };
+  if (result && !JSON.stringify(result.content).includes(probeText)) {
+    response.writeHead(422).end("read result does not contain the fixture");
+    return;
+  }
+  if (result && !body.messages.some((message) => message.role === "assistant"
+    && message.reasoning_content === probeReasoning)) {
+    response.writeHead(422).end("tool-call reasoning did not survive replay");
+    return;
+  }
+  const finishReason = delta.tool_calls ? "tool_calls" : "stop";
+  const frame = (choice) => `data: ${JSON.stringify({
+    id: "probe-chat", object: "chat.completion.chunk", created: 1,
+    model: "deepseek-v4.1-flash", choices: [{ index: 0, ...choice }],
+  })}\n\n`;
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  response.end(frame({ delta, finish_reason: null }) + frame({ delta: {}, finish_reason: finishReason }) + "data: [DONE]\n\n");
+}) : null;
+if (upstream) await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+const upstreamUrl = upstream ? `http://127.0.0.1:${upstream.address().port}` : "http://127.0.0.1:1080";
 writeFileSync(tokenFile, token);
 writeFileSync(
   configFile,
   [
     'mode = "enforce"',
+    ...(offline ? ['worker_origin = "http://worker.invalid"'] : []),
     "per_turn_judge = false",
     'tui_notice = "off"',
     'workflow_mode = "staged"',
@@ -50,7 +99,7 @@ writeFileSync(
 
 const proxy = spawn(
   proxyBin,
-  ["--config", configFile, "--port-file", portFile, "--control-token-file", tokenFile, "--upstream-proxy", "http://127.0.0.1:1080"],
+  ["--config", configFile, "--port-file", portFile, "--control-token-file", tokenFile, "--upstream-proxy", upstreamUrl],
   {
     cwd: root,
     env: {
@@ -195,18 +244,24 @@ ctx.agents = {
 };
 const headers = new Headers();
 const titled = hooks.get("llm-pi-ai/request-headers")(
-  { sessionId: "compact-a", purpose: "compaction" },
+  { sessionId: "compact-a", provider: "opencode-go", baseURL: proxyUrl, purpose: "compaction" },
   headers,
   () => headers,
 );
 const workerHeaders = new Headers();
 const worker = hooks.get("llm-pi-ai/request-headers")(
-  { sessionId: "compact-a" },
+  { sessionId: "compact-a", provider: "opencode-go", baseURL: proxyUrl },
   workerHeaders,
   () => workerHeaders,
 );
 report.protocol.compactionUnscoped = !titled?.get?.("x-jev-session");
 report.protocol.workerScoped = worker?.get?.("x-jev-session") === "compact-a" && worker?.get?.("x-jev-agent") === "compact-a";
+const unrelated = hooks.get("llm-pi-ai/request-headers")(
+  { sessionId: "compact-a", provider: "openrouter", baseURL: "http://unrelated.invalid" },
+  new Headers(),
+  (headers) => headers ?? new Headers(),
+);
+report.protocol.unrelatedUnscoped = !unrelated?.get?.("x-jev-session") && !unrelated?.get?.("x-jev-agent");
 
 const compactAgent = agent("compact-a");
 await hooks.get("tools/post-execute")(
@@ -236,6 +291,7 @@ const logger = createServer((request, response) => {
       session: Boolean(request.headers["x-jev-session"]),
       agent: Boolean(request.headers["x-jev-agent"]),
       status: forwarded.status,
+      tool: request.url === "/jev/post-execute" ? JSON.parse(Buffer.concat(chunks)).tool : undefined,
     });
     response.writeHead(forwarded.status, { "content-type": forwarded.headers.get("content-type") || "application/json" });
     response.end(body);
@@ -244,12 +300,15 @@ const logger = createServer((request, response) => {
 await new Promise((resolve) => logger.listen(0, "127.0.0.1", resolve));
 const loggerUrl = `http://127.0.0.1:${logger.address().port}`;
 const patch = join(root, "patch.json");
+const configResponse = await fetch(`${proxyUrl}/jev/config`);
+if (!configResponse.ok) fail("could not read proxy tool configuration");
+const toolConfig = await configResponse.json();
 writeFileSync(
   patch,
   JSON.stringify([
     { id: "agent-default-model", config: { provider: "opencode-go", model: "deepseek-v4.1-flash" } },
     { id: "llm-pi-ai", config: { providers: { "opencode-go": { baseURL: loggerUrl, apiKeyEnv: "OPENCODE_API_KEY" } } } },
-    { insert: [{ name: pathToFileURL(bridgePath).href, config: { baseURL: loggerUrl, controlToken: token, verificationReminders: true } }] },
+    { insert: [{ name: pathToFileURL(bridgePath).href, config: { ...toolConfig, baseURL: loggerUrl, controlToken: token, requireWorkerRoute: true, verificationReminders: true } }] },
   ]),
 );
 
@@ -257,7 +316,7 @@ const dshHome = join(root, "dsh");
 mkdirSync(dshHome, { recursive: true });
 const dsh = spawn(
   dshBin,
-  ["--profile", "headless", "--patch", patch, "--json", "--permission-mode", "workspace-write", "--approval-policy", "never", "Reply with the single word pong. Do not call any tool."],
+  ["--profile", "headless", "--patch", patch, "--json", "--permission-mode", "workspace-write", "--approval-policy", "never", `Use read to open ${probeFile}, then reply with the single word pong.`],
   {
     cwd: root,
     env: {
@@ -280,6 +339,7 @@ const dshTimeout = setTimeout(() => dsh.kill("SIGKILL"), 120000);
 const dshExit = await new Promise((resolve) => dsh.on("close", resolve));
 clearTimeout(dshTimeout);
 await new Promise((resolve) => logger.close(resolve));
+if (upstream) upstream.close();
 
 const verdictPath = join(state, "jev-proxy/verdicts.jsonl");
 let scoped = 0;
@@ -298,13 +358,24 @@ try {
 }
 report.dsh = {
   exit: dshExit,
-  hookCalls: calls.map(({ method, path, session, agent, status }) => ({ method, path, session, agent, status })),
+  wire,
+  unexpectedUpstream,
+  hookCalls: calls,
   scopedVerdicts: scoped,
   unscopedVerdicts: unscoped,
   efforts: [...new Set(efforts)],
   stderr: redact(dshErr).slice(-500),
 };
-report.ok = legacy.json?.reason === "legacy"
+const scopedCall = (path, tool) => calls.some((call) => call.path === path && call.session && call.agent
+  && call.status === 200 && (tool === undefined || call.tool === tool));
+report.ok = dshExit === 0
+  && unexpectedUpstream === 0
+  && scopedCall("/chat/completions")
+  && scopedCall("/jev/pre-execute")
+  && scopedCall("/jev/post-execute", "read")
+  && scopedCall("/jev/release")
+  && !calls.some((call) => call.path === "/jev/post-execute" && !call.tool)
+  && legacy.json?.reason === "legacy"
   && report.protocol.isolation.scopeDirty === true
   && report.protocol.isolation.siblingDirty === false
   && report.protocol.isolation.release?.reason === "dirty"
@@ -315,6 +386,7 @@ report.ok = legacy.json?.reason === "legacy"
   && report.protocol.failedReminder === true
   && report.protocol.compactionUnscoped === true
   && report.protocol.workerScoped === true
+  && report.protocol.unrelatedUnscoped === true
   && report.protocol.compactionKeepsDirty === true;
 proxy.kill("SIGKILL");
 console.log(JSON.stringify(report));
