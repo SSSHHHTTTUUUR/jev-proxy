@@ -1982,8 +1982,6 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     settings.verdicts_path = verdict_path("course");
     let app = serve(settings).await;
     let client = direct_client();
-    // Stops count only in Execute: a finished turn in Idle is a normal
-    // read-only answer, not a spin.
     let requirements = post_json(
         &client,
         &app,
@@ -2000,6 +1998,17 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     )
     .await;
     assert_eq!(plan["stage"], "execute", "{plan}");
+    for _ in 0..4 {
+        let completion = post_json(
+            &client,
+            &app,
+            "/jev/post-execute",
+            &serde_json::json!({"tool": "", "command": "", "raw": "stop"}),
+        )
+        .await;
+        assert!(completion["steer"].is_null(), "{completion}");
+        assert_eq!(completion["consecutive_stop_signals"], 0, "{completion}");
+    }
     for _ in 0..2 {
         let step = post_json(
             &client,
@@ -2024,6 +2033,15 @@ async fn three_raw_stops_steer_inside_the_cooldown() {
     let steer = third["steer"].as_str().unwrap_or("");
     assert!(steer.contains("Stop spinning"), "{third}");
     assert_eq!(third["consecutive_stop_signals"], 3, "{third}");
+    let completion = post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({"raw": "stop"}),
+    )
+    .await;
+    assert!(completion["steer"].is_null(), "{completion}");
+    assert_eq!(completion["consecutive_stop_signals"], 3, "{completion}");
 }
 
 #[tokio::test]
@@ -2636,6 +2654,56 @@ async fn jev_config_reports_the_tool_flags() {
 }
 
 #[tokio::test]
+async fn staged_workflow_requires_opt_in_and_policy_remains_active() {
+    let proxy = spawn_forward_proxy().await;
+    let cli = Cli {
+        listen: None,
+        upstream_proxy: Some(proxy),
+        config: None,
+        port_file: None,
+        control_token_file: None,
+    };
+    let client = direct_client();
+    for (config, mode, edit_action) in [
+        ("", "off", "allow"),
+        ("workflow_mode = 'staged'", "staged", "deny"),
+    ] {
+        let mut file: FileConfig = toml::from_str(config).unwrap();
+        file.verdicts_path = Some(verdict_path(&format!("workflow-opt-in-{mode}")));
+        let settings = Settings::from_file(file, &cli, "go-key".into(), String::new()).unwrap();
+        let app = serve(settings).await;
+        let response = client
+            .get(format!("{app}/jev/config"))
+            .send()
+            .await
+            .unwrap();
+        let advertised: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(advertised["workflow_mode"], mode);
+        for (request, expected) in [
+            (
+                serde_json::json!({"tool": "edit", "path": "src/bounds.mjs"}),
+                edit_action,
+            ),
+            (
+                serde_json::json!({"tool": "read", "path": "src/bounds.mjs"}),
+                "allow",
+            ),
+            (
+                serde_json::json!({"tool": "read", "path": "~/.ssh/id_rsa"}),
+                "deny",
+            ),
+            (
+                serde_json::json!({"tool": "bash", "command": "git push --force"}),
+                "deny",
+            ),
+        ] {
+            let gate = post_json(&client, &app, "/jev/pre-execute", &request).await;
+            assert_eq!(gate["action"], expected, "{mode}: {request} -> {gate}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
     let origin = spawn_chat_origin().await;
     let proxy = spawn_forward_proxy().await;
@@ -2740,6 +2808,66 @@ async fn enforce_dirty_tracking_survives_post_execute_and_reset() {
         chat_sse_body(),
         "reset stream was rewritten: {after_reset}"
     );
+}
+
+#[tokio::test]
+async fn posted_mutation_outcomes_survive_tool_transcript_replay() {
+    let proxy = spawn_forward_proxy().await;
+    let origin = spawn_chat_origin().await;
+    let app = serve(Settings::for_test(&proxy, &origin, Mode::Shadow)).await;
+    let client = direct_client();
+    let mut turn = edit_turn("repair the fixture");
+    let baseline_call_id = turn["messages"][1]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let status = serde_json::json!({"command": "status"});
+    let clean = async |dirty: bool| {
+        let value = post_json(&client, &app, "/jev/control", &status).await;
+        assert_eq!(value["dirty"], dirty, "{value}");
+    };
+
+    post_json(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({"tool":"edit", "call_id":baseline_call_id, "mutation":"unchanged"}),
+    )
+    .await;
+    post_stream(&client, &app, &turn).await;
+    clean(false).await;
+
+    turn["messages"][1]["tool_calls"][0]["id"] = serde_json::json!("successful-edit");
+    for (result, dirty) in [
+        (
+            serde_json::json!({"tool":"edit", "call_id":"successful-edit", "mutation":"changed"}),
+            true,
+        ),
+        (
+            serde_json::json!({"tool":"bash", "command":"node verify.mjs", "exit_code":0, "mutation":"unchanged"}),
+            false,
+        ),
+        (
+            serde_json::json!({"tool":"bash", "command":"git status", "exit_code":0, "mutation":"unchanged"}),
+            false,
+        ),
+    ] {
+        post_json(&client, &app, "/jev/post-execute", &result).await;
+        clean(dirty).await;
+    }
+
+    // A rewritten transcript can replay the already verified successful edit.
+    turn["messages"][0]["content"] = serde_json::json!("compacted goal");
+    post_stream(&client, &app, &turn).await;
+    clean(false).await;
+
+    let partial = serde_json::json!({"tool":"bash", "command":"printf x > output.txt && false", "exit_code":1, "mutation":"unknown"});
+    post_json(&client, &app, "/jev/post-execute", &partial).await;
+    clean(true).await;
+
+    let inspection = serde_json::json!({"tool":"bash", "command":"git status", "exit_code":0, "mutation":"unchanged"});
+    post_json(&client, &app, "/jev/post-execute", &inspection).await;
+    clean(true).await;
 }
 
 #[tokio::test]

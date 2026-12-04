@@ -83,10 +83,10 @@ pub enum ModelPin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkflowMode {
-    #[default]
     Staged,
     Advisory,
     Shadow,
+    #[default]
     Off,
 }
 
@@ -195,7 +195,7 @@ pub struct FileConfig {
     pub enforce_pinned_model: ModelPin,
     #[serde(default)]
     pub verdicts_path: Option<PathBuf>,
-    /// Staged workflow. `off` skips the plan gate. Safety stays.
+    /// Optional staged workflow. `off` skips the plan gate. Safety stays.
     #[serde(default)]
     pub workflow_mode: WorkflowMode,
     /// In `staged`, block edit/write/mutating bash until `jev_plan_review` is approved.
@@ -338,7 +338,7 @@ impl Default for FileConfig {
             expected_worker_model: String::new(),
             enforce_pinned_model: ModelPin::Warn,
             verdicts_path: None,
-            workflow_mode: WorkflowMode::Staged,
+            workflow_mode: WorkflowMode::default(),
             require_plan_before_write: default_require_plan(),
             consecutive_stop_escalate: default_stop_escalate(),
             per_turn_judge: default_per_turn_judge(),

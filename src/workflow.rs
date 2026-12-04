@@ -82,9 +82,14 @@ pub struct Workflow {
     /// result computed from an older snapshot is discarded instead of
     /// overwriting a transition that landed while the judge was in flight.
     pub generation: u64,
+    pub(crate) accounted_edits: std::collections::VecDeque<String>,
 }
 
 impl Workflow {
+    pub(crate) fn edit_accounted_for(&self, id: &str) -> bool {
+        self.accounted_edits.iter().any(|entry| entry == id)
+    }
+
     /// Snapshot token for a result computed against this workflow state.
     /// Both halves must match before the result may be applied.
     pub fn result_token(&self) -> (u64, u64) {
@@ -111,6 +116,7 @@ impl Default for Workflow {
             approved_requirements: None,
             approved_plan: None,
             dirty_since_last_verification: false,
+            accounted_edits: Default::default(),
             consecutive_stop_signals: 0,
             workspace: String::new(),
             triage: None,
@@ -203,7 +209,7 @@ fn write_blocked(state: &Workflow, settings: &Settings, tool: &str, command: &st
 fn write_lock_reason(state: &Workflow) -> String {
     match state.stage {
         Stage::Idle => format!(
-            "Writes are locked in stage {}. Call jev_triage to classify the task. A trivial task unlocks edits directly; otherwise submit jev_requirements, then jev_plan_review, and wait until both are approved before edit, write, or a mutating shell.",
+            "Writes are locked in stage {}. Inspect as needed, then call jev_triage before writing. A bounded repair with a clear specification and targeted check can unlock edits directly. A staged task needs jev_requirements, then jev_plan_review.",
             state.stage.as_str()
         ),
         Stage::Requirements => format!(
@@ -330,7 +336,26 @@ pub struct PostNote<'a> {
     pub raw_stop: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mutation {
+    Changed,
+    Unchanged,
+    Unknown,
+}
+
+#[cfg(test)]
 pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) -> PostUpdate {
+    note_post_with_outcome(state, settings, note, None, None)
+}
+
+pub fn note_post_with_outcome(
+    state: &mut Workflow,
+    settings: &Settings,
+    note: PostNote<'_>,
+    outcome: Option<Mutation>,
+    call_id: Option<&str>,
+) -> PostUpdate {
     let PostNote {
         tool,
         command,
@@ -339,12 +364,34 @@ pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) 
         output_tail,
         raw_stop,
     } = note;
-    let mutating = if policy::is_shell_tool(tool) && !command.trim().is_empty() {
+    let has_tool_step = !tool.trim().is_empty() || !command.trim().is_empty();
+    // Older bridges reported every ordinary completion as a stop signal.
+    // Only a tool result can carry a stop through this endpoint.
+    if raw_stop && !has_tool_step {
+        return PostUpdate {
+            steer: None,
+            stage: state.stage,
+            advisory: false,
+        };
+    }
+    if let Some(id) = call_id.filter(|id| !id.is_empty() && id.len() <= 256) {
+        if outcome.is_some() && is_edit_tool(tool) && !state.edit_accounted_for(id) {
+            if state.accounted_edits.len() >= 512 {
+                state.accounted_edits.pop_front();
+            }
+            state.accounted_edits.push_back(id.to_owned());
+        }
+    }
+    let mutating = if let Some(outcome) = outcome {
+        outcome != Mutation::Unchanged
+    } else if policy::is_shell_tool(tool) && !command.trim().is_empty() {
         is_mutating(tool, command)
     } else {
         mutated || is_mutating(tool, command)
     };
-    let pure_verifier = policy::is_shell_tool(tool) && is_pure_verifier(command);
+    let pure_verifier = outcome != Some(Mutation::Changed)
+        && policy::is_shell_tool(tool)
+        && is_pure_verifier(command);
     if mutating {
         // A pure verifier is classified as mutating only because it is not a
         // read-only inspection; it must not re-dirty the tree it just checked.
@@ -373,10 +420,8 @@ pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) 
     } else if raw_stop && !mutating && state.stage == Stage::Execute {
         state.consecutive_stop_signals = state.consecutive_stop_signals.saturating_add(1);
     }
-    // A real tool step (the synthetic stop note carries neither tool nor
-    // command) advances the course-check clock. The nudge below does not
-    // touch progress or plan alignment.
-    if state.stage == Stage::Execute && (!tool.is_empty() || !command.trim().is_empty()) {
+    // Only a tool step advances the course-check clock.
+    if state.stage == Stage::Execute && has_tool_step {
         state.tool_steps_since_course_check = state.tool_steps_since_course_check.saturating_add(1);
     }
     let (steer, advisory) = match course_steer(state, settings) {
@@ -961,11 +1006,11 @@ fn triage_payload(model: &str, pinned: &str, task_summary: &str, proposed_path: 
         "questions": {
             "classification": {
                 "type": "choice",
-                "instructions": "Classify this task. read_only means no file writes are needed: reading, answering, or auditing only. trivial means a mechanical task with no architectural risk, where requirements and a plan would be overhead: a small self-contained edit (a typo, a README line, a one-line fix), or a VCS-only task that stages and commits already-verified changes without modifying source files. staged means the task changes behavior or structure and requirements plus a plan should be approved before any edit.",
+                "instructions": "Classify against the pinned user request. Use the worker's summary as evidence about implementation scope. Treat the proposed path as advisory. Judge the decisions and risks still open after inspection, regardless of the number of files or whether behavior changes. A mechanical task that stages and commits already-verified changes without modifying source files is trivial. If the task requires changes and its scope or risk is still uncertain, choose staged.",
                 "criteria": {
-                    "read_only": "The task needs no writes; keep the session idle.",
-                    "trivial": "A tiny self-contained edit, or mechanical staging/committing of already-verified changes with no source edits; unlock writes without a plan.",
-                    "staged": "Real implementation work; lock writes until requirements and a plan pass."
+                    "read_only": "The user asks only for inspection, an answer, or an audit, with no writes required.",
+                    "trivial": "A small self-contained edit or a bounded correction to already-specified behavior with a clear, targeted verification check, even across a few files. No decisions about architecture, interfaces, migrations, security, or rollout remain. Also includes mechanical staging and committing of already-verified changes with no source edits.",
+                    "staged": "The work requires an architectural or interface decision, a data migration, security-sensitive changes, a risky rollout, or clarification of material ambiguity. Requirements and a plan can resolve those issues before writes."
                 }
             }
         }
@@ -1544,16 +1589,20 @@ pub fn is_mutating(tool: &str, command: &str) -> bool {
     if name.starts_with("jev_") {
         return false;
     }
-    if matches!(
-        name.as_str(),
-        "edit" | "write" | "apply_patch" | "applypatch" | "notebookedit"
-    ) {
+    if is_edit_tool(&name) {
         return true;
     }
     if !matches!(name.as_str(), "bash" | "shell" | "exec" | "terminal") {
         return false;
     }
     !read_only_shell(command)
+}
+
+pub(crate) fn is_edit_tool(tool: &str) -> bool {
+    matches!(
+        tool.to_ascii_lowercase().as_str(),
+        "edit" | "write" | "apply_patch" | "applypatch" | "notebookedit"
+    )
 }
 
 fn read_only_shell(command: &str) -> bool {
@@ -2947,6 +2996,41 @@ mod tests {
             trivial.contains("staging") && trivial.contains("committing"),
             "{trivial}"
         );
+    }
+
+    #[test]
+    fn triage_prompt_distinguishes_a_bounded_repair_from_open_design_decisions() {
+        let tasks: Value = serde_json::from_str(include_str!("../eval/tasks.json")).unwrap();
+        let goal = tasks["window-cache"]["prompt"].as_str().unwrap();
+        let summary = "Fix the inclusive window boundaries in bounds.mjs and remove the stale cache in report.mjs. Keep order.mjs and run node verify.mjs.";
+        let payload = triage_payload("test-model", goal, summary, "trivial");
+        assert_eq!(payload["state"]["pinned_prompt"], goal);
+        assert_eq!(payload["state"]["task_summary"], summary);
+        assert_eq!(payload["state"]["proposed_path"], "trivial");
+
+        let question = &payload["questions"]["classification"];
+        let instructions = question["instructions"].as_str().unwrap();
+        assert!(instructions.contains("against the pinned user request"));
+        assert!(instructions.contains("proposed path as advisory"));
+        assert!(instructions.contains("uncertain, choose staged"));
+        let criteria = &question["criteria"];
+        let trivial = criteria["trivial"].as_str().unwrap();
+        assert!(trivial.contains("bounded correction to already-specified behavior"));
+        assert!(trivial.contains("targeted verification check, even across a few files"));
+        let staged = criteria["staged"].as_str().unwrap();
+        for risk in [
+            "interface decision",
+            "data migration",
+            "security-sensitive",
+            "risky rollout",
+            "material ambiguity",
+        ] {
+            assert!(staged.contains(risk), "{staged}");
+        }
+        assert!(criteria["read_only"]
+            .as_str()
+            .unwrap()
+            .contains("no writes required"));
     }
 
     #[test]

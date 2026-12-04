@@ -1375,16 +1375,16 @@ fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
     match head {
         "cargo" => cargo_verifier(unwrapped),
         "nix" => nix_verifier(unwrapped, depth),
-        "node" => node_test_verifier(unwrapped),
+        "node" => node_verifier(unwrapped),
         "check-local.sh" => true,
         _ => false,
     }
 }
 
 /// `node --test ...` runs Node's test runner. Only `--test` before `--` or
-/// the first positional script counts; `node script.mjs --test` passes the
-/// flag to the script, not to Node.
-fn node_test_verifier(tokens: &[String]) -> bool {
+/// the first positional script counts. The bridge also recognizes an explicit
+/// `node verify.mjs` check, with an optional path to the script.
+fn node_verifier(tokens: &[String]) -> bool {
     let mut saw_test = false;
     let mut i = 1;
     while let Some(token) = tokens.get(i) {
@@ -1432,7 +1432,7 @@ fn node_test_verifier(tokens: &[String]) -> bool {
             continue;
         }
         if !saw_test {
-            return false;
+            return token == "verify.mjs" || token.ends_with("/verify.mjs");
         }
         i += 1;
     }

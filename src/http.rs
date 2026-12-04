@@ -1776,6 +1776,8 @@ struct PostExecBody {
     command: String,
     #[serde(default)]
     mutated: bool,
+    mutation: Option<workflow::Mutation>,
+    call_id: Option<String>,
     exit_code: Option<i32>,
     #[serde(default)]
     output_tail: String,
@@ -1792,7 +1794,7 @@ async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl 
         if !req.workspace.is_empty() {
             state.workflow.workspace = req.workspace.clone();
         }
-        workflow::note_post(
+        workflow::note_post_with_outcome(
             &mut state.workflow,
             &app.inner.settings,
             workflow::PostNote {
@@ -1803,6 +1805,8 @@ async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl 
                 output_tail: &req.output_tail,
                 raw_stop,
             },
+            req.mutation,
+            req.call_id.as_deref(),
         )
     };
     if let Some(steer) = &update.steer {

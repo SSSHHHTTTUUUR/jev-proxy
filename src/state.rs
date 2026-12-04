@@ -129,6 +129,7 @@ impl RollingState {
         let keep_head = self.head_digest.clone();
         let keep_workflow_ws = self.workflow.workspace.clone();
         let keep_epoch = self.workflow.epoch;
+        let accounted_edits = std::mem::take(&mut self.workflow.accounted_edits);
         *self = Self::default();
         self.read_only_streak_turns = keep_streak;
         self.workspace = keep_workspace;
@@ -136,6 +137,7 @@ impl RollingState {
         self.head_digest = keep_head;
         self.workflow.workspace = keep_workflow_ws;
         self.workflow.epoch = keep_epoch;
+        self.workflow.accounted_edits = accounted_edits;
     }
 
     /// Pin the objective once. Later progress calls must not rewrite it, or
@@ -171,7 +173,9 @@ impl RollingState {
             )
         };
         self.recent.push(line);
-        if batch.iter().any(is_code_edit_call) {
+        if batch.iter().any(|call| {
+            crate::workflow::is_edit_tool(&call.name) && !self.workflow.edit_accounted_for(&call.id)
+        }) {
             self.workflow.dirty_since_last_verification = true;
         }
         self.note_turn(read_only);
@@ -522,13 +526,6 @@ fn call_arg_hint(call: &ToolCall) -> String {
         raw = call.args.clone();
     }
     clip(&redact(&one_line(&raw)), 140)
-}
-
-fn is_code_edit_call(call: &ToolCall) -> bool {
-    matches!(
-        call.name.to_ascii_lowercase().as_str(),
-        "edit" | "write" | "apply_patch" | "applypatch" | "notebookedit"
-    )
 }
 
 fn is_read_only_call(call: &ToolCall) -> bool {
