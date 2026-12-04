@@ -3661,6 +3661,333 @@ async fn spawn_decisions_recording(
     (format!("http://{addr}"), bodies)
 }
 
+#[tokio::test]
+async fn scoped_sessions_keep_separate_workflow_state_and_log_their_ids() {
+    let log = verdict_path("scope");
+    let proxy_port = closed_port().await;
+    let mut settings = Settings::for_test(
+        &format!("http://127.0.0.1:{proxy_port}"),
+        "http://127.0.0.1:1",
+        Mode::Enforce,
+    );
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let edit = serde_json::json!({
+        "tool": "edit",
+        "mutated": true,
+        "raw": ""
+    });
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &edit,
+        Some("sess-a"),
+        Some("worker"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("sess-a"),
+        Some("worker"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["dirty_since_last_verification"], true, "{body}");
+
+    let (status, body) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("sess-b"),
+        Some("worker"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["dirty_since_last_verification"], false, "{body}");
+
+    let (status, body) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        value["dirty_since_last_verification"], false,
+        "legacy state picked up sess-a"
+    );
+
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "reset"}),
+        Some("sess-a"),
+        Some("worker"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("sess-a"),
+        Some("worker"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["dirty_since_last_verification"], false, "{body}");
+
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &edit,
+        Some("sess-a/child"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        None,
+        Some("worker"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let loop_body = serde_json::json!({
+        "stream": false,
+        "messages": [
+            {"role": "user", "content": "do the task"},
+            tool("bash"),
+            tool("bash"),
+            tool("bash")
+        ]
+    });
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/chat/completions",
+        &loop_body,
+        Some("sess-log"),
+        Some("child-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("blocked a loop"), "{text}");
+    let lines = wait_for_verdicts(&log, 1).await;
+    assert_eq!(lines[0]["session_id"], "sess-log");
+    assert_eq!(lines[0]["agent_id"], "child-1");
+    assert_eq!(lines[0]["hook"], "turn");
+
+    // Three scopes already exist. The map refuses the 257th instead of evicting.
+    for index in 0..253 {
+        let id = format!("cap-{index}");
+        let (status, _) = scoped(
+            &client,
+            &app,
+            "/jev/control",
+            &serde_json::json!({"command": "status"}),
+            Some(&id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "scope {index}");
+    }
+    let (status, _) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("cap-overflow"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn release_drops_only_idle_clean_scopes() {
+    let proxy_port = closed_port().await;
+    let settings = Settings::for_test(
+        &format!("http://127.0.0.1:{proxy_port}"),
+        "http://127.0.0.1:1",
+        Mode::Enforce,
+    );
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/release",
+        &serde_json::json!({}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"released\":false"), "{text}");
+    assert!(text.contains("\"reason\":\"legacy\""), "{text}");
+
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "off"}),
+        Some("idle-1"),
+        Some("idle-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"bypass\":true"), "{text}");
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/release",
+        &serde_json::json!({}),
+        Some("idle-1"),
+        Some("idle-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"released\":true"), "{text}");
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("idle-1"),
+        Some("idle-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"bypass\":false"), "{text}");
+
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/post-execute",
+        &serde_json::json!({"tool": "edit", "mutated": true, "raw": ""}),
+        Some("dirty-1"),
+        Some("dirty-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/release",
+        &serde_json::json!({}),
+        Some("dirty-1"),
+        Some("dirty-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"released\":false"), "{text}");
+    assert!(text.contains("\"reason\":\"dirty\""), "{text}");
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("dirty-1"),
+        Some("dirty-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"dirty\":true"), "{text}");
+
+    // A down judge fails triage closed to staged, which leaves Requirements.
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/triage",
+        &serde_json::json!({"task_summary": "change the file", "proposed_path": "staged"}),
+        Some("plan-1"),
+        Some("plan-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/release",
+        &serde_json::json!({}),
+        Some("plan-1"),
+        Some("plan-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"released\":false"), "{text}");
+    assert!(text.contains("\"reason\":\"active\""), "{text}");
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("plan-1"),
+        Some("plan-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"stage\":\"requirements\""), "{text}");
+
+    // Releasing one scope does not clear a sibling.
+    let (status, text) = scoped(
+        &client,
+        &app,
+        "/jev/control",
+        &serde_json::json!({"command": "status"}),
+        Some("dirty-1"),
+        Some("dirty-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("\"dirty\":true"), "{text}");
+}
+
+async fn scoped(
+    client: &reqwest::Client,
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+    session: Option<&str>,
+    agent: Option<&str>,
+) -> (StatusCode, String) {
+    let mut request = client.post(format!("{base}{path}")).json(body);
+    if let Some(session) = session {
+        request = request.header("x-jev-session", session);
+    }
+    if let Some(agent) = agent {
+        request = request.header("x-jev-agent", agent);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    (status, text)
+}
+
 async fn serve(settings: Settings) -> String {
     let app = ProxyApp::new(settings).unwrap();
     spawn_router(app).await

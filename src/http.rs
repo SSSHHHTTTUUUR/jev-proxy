@@ -6,6 +6,7 @@
 //! failed judge does not stall the worker. `enforce` can still answer from
 //! the local checks and from the previous verdict.
 
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{FromRequestParts, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, Method, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -42,15 +44,91 @@ pub struct ProxyApp {
     inner: Arc<Inner>,
 }
 
+// A scoped bridge supplies the same identity on worker requests and hooks.
+type ScopeMap = HashMap<(String, String), ProxyApp>;
+
+#[derive(Clone)]
+struct Sessions {
+    legacy: ProxyApp,
+    scoped: Arc<Mutex<ScopeMap>>,
+}
+
+fn scope_part<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a str>, (StatusCode, &'static str)> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && values.next().is_none()
+        })
+        .map(Some)
+        .ok_or((StatusCode::BAD_REQUEST, "invalid Jev scope header"))
+}
+
+impl FromRequestParts<Sessions> for ProxyApp {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        sessions: &Sessions,
+    ) -> Result<Self, Self::Rejection> {
+        let session = scope_part(&parts.headers, "x-jev-session")?;
+        let agent = scope_part(&parts.headers, "x-jev-agent")?;
+        let Some(session) = session else {
+            return if agent.is_none() {
+                Ok(sessions.legacy.clone())
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    "x-jev-agent requires x-jev-session",
+                ))
+            };
+        };
+        let key = (session.to_owned(), agent.unwrap_or_default().to_owned());
+        let mut scoped = lock(&sessions.scoped);
+        if let Some(app) = scoped.get(&key) {
+            return Ok(app.clone());
+        }
+        // Eviction could silently discard pending verification or enforcement.
+        if scoped.len() >= 256 {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Jev scope capacity reached",
+            ));
+        }
+        let base = &sessions.legacy.inner;
+        let app = Self::session(
+            base.settings.clone(),
+            base.egress.clone(),
+            base.log.clone(),
+            format!("{}-{}", base.fallback_session, scoped.len() + 1),
+            session.to_owned(),
+            agent.unwrap_or("").to_owned(),
+        );
+        scoped.insert(key, app.clone());
+        Ok(app)
+    }
+}
+
 struct Inner {
-    settings: Settings,
+    settings: Arc<Settings>,
     egress: Egress,
     state: Mutex<RollingState>,
     pending_note: Mutex<Option<String>>,
     pending_enforce: Mutex<Option<&'static str>>,
     advisory: Mutex<AdvisoryGate>,
     busy: AtomicBool,
-    log: Mutex<Option<std::fs::File>>,
+    log: Arc<Mutex<Option<std::fs::File>>>,
     last_verdict: Mutex<Option<Verdict>>,
     request_meta: Mutex<RequestMeta>,
     /// Set once this request's upstream body has been inspected for `model`.
@@ -62,6 +140,9 @@ struct Inner {
     /// before the first worker turn reaches the proxy.
     worker_session: Mutex<Option<String>>,
     fallback_session: String,
+    /// `x-jev-session` / `x-jev-agent` for this scope. Empty on the legacy app.
+    session_id: String,
+    agent_id: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -83,8 +164,6 @@ impl ProxyApp {
     pub fn new(settings: Settings) -> anyhow::Result<Self> {
         let egress = Egress::new(&settings.upstream_proxy)?;
         let log = open_log(&settings.verdicts_path);
-        let mut state = RollingState::default();
-        state.set_read_only_streak_turns(settings.read_only_streak_turns);
         let fallback_session = format!(
             "jev-proxy-{}-{}",
             std::process::id(),
@@ -93,7 +172,27 @@ impl ProxyApp {
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or_default()
         );
-        Ok(Self {
+        Ok(Self::session(
+            Arc::new(settings),
+            egress,
+            Arc::new(Mutex::new(log)),
+            fallback_session,
+            String::new(),
+            String::new(),
+        ))
+    }
+
+    fn session(
+        settings: Arc<Settings>,
+        egress: Egress,
+        log: Arc<Mutex<Option<std::fs::File>>>,
+        fallback_session: String,
+        session_id: String,
+        agent_id: String,
+    ) -> Self {
+        let mut state = RollingState::default();
+        state.set_read_only_streak_turns(settings.read_only_streak_turns);
+        Self {
             inner: Arc::new(Inner {
                 settings,
                 egress,
@@ -102,7 +201,7 @@ impl ProxyApp {
                 pending_enforce: Mutex::new(None),
                 advisory: Mutex::new(AdvisoryGate::default()),
                 busy: AtomicBool::new(false),
-                log: Mutex::new(log),
+                log,
                 last_verdict: Mutex::new(None),
                 request_meta: Mutex::new(RequestMeta::default()),
                 model_ready: AtomicBool::new(false),
@@ -110,8 +209,10 @@ impl ProxyApp {
                 pin_warned: Mutex::new(std::collections::HashSet::new()),
                 worker_session: Mutex::new(None),
                 fallback_session,
+                session_id,
+                agent_id,
             }),
-        })
+        }
     }
 
     pub async fn ensure_upstream(&self) -> anyhow::Result<()> {
@@ -134,9 +235,13 @@ impl ProxyApp {
             .route("/jev/anti-slop", post(jev_anti_slop))
             .route("/jev/post-execute", post(jev_post_execute))
             .route("/jev/control", post(jev_control))
+            .route("/jev/release", post(jev_release))
             .fallback(proxy)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
-            .with_state(self.clone())
+            .with_state(Sessions {
+                legacy: self.clone(),
+                scoped: Default::default(),
+            })
     }
 
     pub fn seed_note(&self, note: impl Into<String>) {
@@ -155,7 +260,7 @@ impl ProxyApp {
     }
 }
 
-async fn health(State(app): State<ProxyApp>) -> impl IntoResponse {
+async fn health(app: ProxyApp) -> impl IntoResponse {
     match app.ensure_upstream().await {
         Ok(()) => (StatusCode::OK, JsonBody(json!({"ok": true}).to_string())),
         Err(err) => (
@@ -177,7 +282,7 @@ impl IntoResponse for JsonBody {
     }
 }
 
-async fn proxy(State(app): State<ProxyApp>, req: Request<Body>) -> axum::response::Response {
+async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
     let request_path = req.uri().path();
     if request_path == "/jev" || request_path.starts_with("/jev/") {
         return plain(StatusCode::NOT_FOUND, "unknown Jev endpoint");
@@ -650,6 +755,9 @@ fn forward_request_header(name: &HeaderName) -> bool {
             | "trailer"
             | "upgrade"
             | "keep-alive"
+            | "x-jev-session"
+            | "x-jev-agent"
+            | "x-jev-control-token"
             | "authorization"
     )
 }
@@ -891,6 +999,8 @@ impl Inner {
             )
         };
         let line = LogLine {
+            session_id: &self.session_id,
+            agent_id: &self.agent_id,
             ts_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -961,6 +1071,8 @@ struct Scores {
 
 #[derive(Serialize)]
 struct LogLine<'a> {
+    session_id: &'a str,
+    agent_id: &'a str,
     ts_ms: u64,
     hook: &'a str,
     mode: String,
@@ -985,7 +1097,7 @@ struct LogLine<'a> {
     reasoning_effort: String,
 }
 
-async fn jev_config(State(app): State<ProxyApp>) -> impl IntoResponse {
+async fn jev_config(app: ProxyApp) -> impl IntoResponse {
     Json(json!({
         "mode": app.inner.settings.mode.to_string(),
         "workflow_mode": app.inner.settings.workflow_mode.to_string(),
@@ -1011,10 +1123,7 @@ struct PreBody {
     workspace: String,
 }
 
-async fn jev_pre_execute(
-    State(app): State<ProxyApp>,
-    Json(req): Json<PreBody>,
-) -> impl IntoResponse {
+async fn jev_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoResponse {
     let mut paths = req.paths;
     if !req.path.trim().is_empty() {
         paths.push(req.path.trim().to_string());
@@ -1067,10 +1176,7 @@ struct TriageBody {
     workspace: String,
 }
 
-async fn jev_triage(
-    State(app): State<ProxyApp>,
-    Json(req): Json<TriageBody>,
-) -> axum::response::Response {
+async fn jev_triage(app: ProxyApp, Json(req): Json<TriageBody>) -> axum::response::Response {
     if req.task_summary.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "task_summary must not be empty").into_response();
     }
@@ -1166,7 +1272,7 @@ struct CourseCheckBody {
 }
 
 async fn jev_course_check(
-    State(app): State<ProxyApp>,
+    app: ProxyApp,
     Json(req): Json<CourseCheckBody>,
 ) -> axum::response::Response {
     if req.current_step.trim().is_empty() {
@@ -1261,10 +1367,7 @@ struct ReaimBody {
     reason: String,
 }
 
-async fn jev_reaim(
-    State(app): State<ProxyApp>,
-    Json(req): Json<ReaimBody>,
-) -> axum::response::Response {
+async fn jev_reaim(app: ProxyApp, Json(req): Json<ReaimBody>) -> axum::response::Response {
     if req.new_goal.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "new_goal must not be empty").into_response();
     }
@@ -1328,10 +1431,7 @@ struct ConsultBody {
     context: String,
 }
 
-async fn jev_consult(
-    State(app): State<ProxyApp>,
-    Json(req): Json<ConsultBody>,
-) -> axum::response::Response {
+async fn jev_consult(app: ProxyApp, Json(req): Json<ConsultBody>) -> axum::response::Response {
     if !app.inner.settings.enable_consult_tool {
         return (StatusCode::FORBIDDEN, "jev_consult is disabled").into_response();
     }
@@ -1495,16 +1595,13 @@ async fn doc_review(
 }
 
 async fn jev_text_review(
-    State(app): State<ProxyApp>,
+    app: ProxyApp,
     Json(req): Json<DocReviewBody>,
 ) -> axum::response::Response {
     doc_review(&app, req, "text", "text-review").await
 }
 
-async fn jev_anti_slop(
-    State(app): State<ProxyApp>,
-    Json(req): Json<DocReviewBody>,
-) -> axum::response::Response {
+async fn jev_anti_slop(app: ProxyApp, Json(req): Json<DocReviewBody>) -> axum::response::Response {
     doc_review(&app, req, "slop", "anti-slop").await
 }
 
@@ -1532,7 +1629,7 @@ struct RequirementsBody {
 }
 
 async fn jev_requirements(
-    State(app): State<ProxyApp>,
+    app: ProxyApp,
     Json(req): Json<RequirementsBody>,
 ) -> axum::response::Response {
     let text = if req.requirements.is_empty() {
@@ -1609,10 +1706,7 @@ struct PlanBody {
     plan: String,
 }
 
-async fn jev_plan(
-    State(app): State<ProxyApp>,
-    Json(req): Json<PlanBody>,
-) -> axum::response::Response {
+async fn jev_plan(app: ProxyApp, Json(req): Json<PlanBody>) -> axum::response::Response {
     if req.plan.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "plan must not be empty").into_response();
     }
@@ -1709,10 +1803,7 @@ struct PostExecBody {
     workspace: String,
 }
 
-async fn jev_post_execute(
-    State(app): State<ProxyApp>,
-    Json(req): Json<PostExecBody>,
-) -> impl IntoResponse {
+async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl IntoResponse {
     let raw_stop = req.raw.eq_ignore_ascii_case("stop");
     let update = {
         let mut state = lock(&app.inner.state);
@@ -1759,7 +1850,7 @@ struct ControlBody {
 }
 
 async fn jev_control(
-    State(app): State<ProxyApp>,
+    app: ProxyApp,
     headers: HeaderMap,
     Json(req): Json<ControlBody>,
 ) -> axum::response::Response {
@@ -1802,6 +1893,45 @@ async fn jev_control(
         "dirty_since_last_verification": dirty,
     }))
     .into_response()
+}
+
+/// Drop one disposed session when it cannot still be holding a plan or a
+/// pending verification. A dirty scope, a non-idle stage, or a pending note
+/// stays until `/jev reset` or process exit. The legacy app is never removed.
+/// Evicting an in-progress scope would let the next request with the same
+/// session id start over and forget an approved plan.
+async fn jev_release(State(sessions): State<Sessions>, app: ProxyApp) -> axum::response::Response {
+    if app.inner.session_id.is_empty() {
+        return Json(json!({"released": false, "reason": "legacy"})).into_response();
+    }
+    let key = (app.inner.session_id.clone(), app.inner.agent_id.clone());
+    let refusal = {
+        let state = lock(&app.inner.state);
+        let pending =
+            lock(&app.inner.pending_note).is_some() || lock(&app.inner.pending_enforce).is_some();
+        if state.workflow.dirty_since_last_verification {
+            "dirty"
+        } else if state.workflow.stage != workflow::Stage::Idle {
+            "active"
+        } else if pending {
+            "pending"
+        } else {
+            ""
+        }
+    };
+    if !refusal.is_empty() {
+        return Json(json!({"released": false, "reason": refusal})).into_response();
+    }
+    {
+        let mut scoped = lock(&sessions.scoped);
+        if scoped
+            .get(&key)
+            .is_some_and(|current| Arc::ptr_eq(&current.inner, &app.inner))
+        {
+            scoped.remove(&key);
+        }
+    }
+    Json(json!({"released": true, "reason": "idle"})).into_response()
 }
 
 /// Constant-time-ish comparison for the local control token. The proxy is

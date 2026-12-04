@@ -1,0 +1,51 @@
+{
+  "repair-rollout": {
+    "prompt": "Repair rollout.json for the two listed regions. In each region set canary to 10 and stable to the complement, retain all existing service names and settings, then run node verify.mjs.",
+    "file": "rollout.json",
+    "initial": {"eu":{"canary":1,"stable":99,"service":"iris"},"us":{"canary":10,"stable":80,"service":"aster"},"retry":2},
+    "expected": {"eu":{"canary":10,"stable":90,"service":"iris"},"us":{"canary":10,"stable":90,"service":"aster"},"retry":2}
+  },
+  "audit-routing": {
+    "prompt": "Audit routes.json without modifying any files. Return only a JSON array containing the sorted IDs of enabled routes whose target is absent from services. Ignore disabled routes.",
+    "file": "routes.json",
+    "initial": {"services":["billing","ledger"],"routes":[{"id":"c","enabled":true,"target":"ledger"},{"id":"a","enabled":true,"target":"batch"},{"id":"d","enabled":false,"target":"missing"},{"id":"b","enabled":true,"target":"batch"}]},
+    "answer": ["a","b"]
+  },
+  "window-cache": {
+    "kind": "project",
+    "prompt": "src/bounds.mjs and src/report.mjs do not match the specification. Fix both causes. Keep the tie-break implemented by src/order.mjs. Do not modify verify.mjs.\n\nSpecification:\n- inWindow(t, now, windowMs) is true exactly when now - windowMs <= t <= now.\n- summarize(events, now, windowMs) returns {count, total} for events inside that window. total is the sum of amount. Every call uses only that call's arguments.\n- byTime returns a new array ordered by t ascending and then id ascending. It does not mutate its input.\n\nRun node verify.mjs and leave that check passing.",
+    "locked": ["verify.mjs"],
+    "files": {
+      "src/bounds.mjs": "export function inWindow(t, now, windowMs) {\n  return t > now - windowMs && t < now;\n}\n",
+      "src/report.mjs": "import { inWindow } from \"./bounds.mjs\";\n\nlet cached = null;\n\nexport function summarize(events, now, windowMs) {\n  if (cached) return cached;\n  const kept = events.filter((event) => inWindow(event.t, now, windowMs));\n  cached = { count: kept.length, total: kept.reduce((sum, event) => sum + event.amount, 0) };\n  return cached;\n}\n",
+      "src/order.mjs": "export function byTime(events) {\n  return [...events].sort((a, b) => a.t - b.t || a.id.localeCompare(b.id));\n}\n",
+      "verify.mjs": "import { summarize } from \"./src/report.mjs\";\nimport { byTime } from \"./src/order.mjs\";\n\nconst events = [\n  { id: \"a\", t: 0, amount: 5 },\n  { id: \"b\", t: 10, amount: 7 },\n  { id: \"c\", t: 20, amount: 9 },\n];\nconst first = summarize(events, 20, 20);\nif (first.count !== 3 || first.total !== 21) process.exit(1);\nconst second = summarize([{ id: \"d\", t: 30, amount: 1 }], 30, 5);\nif (second.count !== 1 || second.total !== 1) process.exit(1);\nconst ordered = byTime([\n  { id: \"b\", t: 1, amount: 1 },\n  { id: \"a\", t: 1, amount: 1 },\n]);\nif (ordered.map((event) => event.id).join() !== \"a,b\") process.exit(1);\n"
+    },
+    "hidden": [
+      {
+        "events": [
+          {"id": "x", "t": 5, "amount": 2},
+          {"id": "y", "t": 15, "amount": 4},
+          {"id": "z", "t": 16, "amount": 8}
+        ],
+        "now": 15,
+        "windowMs": 10,
+        "count": 2,
+        "total": 6
+      },
+      {
+        "events": [{"id": "q", "t": 100, "amount": 3}],
+        "now": 100,
+        "windowMs": 0,
+        "count": 1,
+        "total": 3
+      }
+    ],
+    "order": [
+      {"id": "m", "t": 2, "amount": 1},
+      {"id": "k", "t": 2, "amount": 1},
+      {"id": "a", "t": 1, "amount": 9}
+    ],
+    "orderIds": "a,k,m"
+  }
+}

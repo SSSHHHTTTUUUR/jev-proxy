@@ -52,10 +52,24 @@ pub fn tool_batches(value: &Value) -> Vec<Vec<ToolCall>> {
             let batch = message_tool_batch(msg);
             if !batch.is_empty() {
                 out.push(batch);
+            } else if msg["role"].as_str() == Some("user") && !tool_results_only(msg) {
+                // A new user instruction starts a new streak. Tool results
+                // delivered as a user message stay in the same turn. Assistant
+                // prose between calls is not a new task, so it keeps the streak.
+                out.clear();
             }
         }
     }
     out
+}
+
+fn tool_results_only(msg: &Value) -> bool {
+    msg["content"].as_array().is_some_and(|parts| {
+        !parts.is_empty()
+            && parts
+                .iter()
+                .all(|part| part["type"].as_str() == Some("tool_result"))
+    })
 }
 
 pub fn message_tool_batch(msg: &Value) -> Vec<ToolCall> {
@@ -430,6 +444,52 @@ mod tests {
     #[test]
     fn two_calls_are_not_a_loop() {
         assert!(local_enforce(&body(&["bash", "bash"]), 3, None).is_none());
+    }
+
+    #[test]
+    fn a_new_user_message_starts_a_new_loop_streak() {
+        let body = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "first task"},
+                tool_message("bash"),
+                tool_message("bash"),
+                tool_message("bash"),
+                {"role": "user", "content": "new task"},
+                tool_message("bash")
+            ]
+        })
+        .to_string();
+        assert!(local_enforce(&body, 3, None).is_none());
+    }
+
+    #[test]
+    fn assistant_prose_and_tool_results_keep_the_streak() {
+        let body = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "do the task"},
+                tool_message("bash"),
+                {"role": "assistant", "content": "same command again"},
+                {"role": "user", "content": [{"type": "tool_result", "text": "ok"}]},
+                tool_message("bash"),
+                {"role": "user", "content": [{"type": "tool_result", "text": "ok"}]},
+                tool_message("bash")
+            ]
+        })
+        .to_string();
+        let hit = local_enforce(&body, 3, None).unwrap();
+        assert_eq!(hit.kind, "loop");
+    }
+
+    fn tool_message(name: &str) -> Value {
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "1",
+                "type": "function",
+                "function": {"name": name, "arguments": "{\"path\":\"a\"}"}
+            }]
+        })
     }
 
     #[test]

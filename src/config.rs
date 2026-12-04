@@ -222,6 +222,9 @@ pub struct FileConfig {
     /// steps without one. 0 disables the nudge.
     #[serde(default = "default_course_check_interval_turns")]
     pub course_check_interval_turns: u32,
+    /// Use the interval as a cooldown and nudge only after repeated failures.
+    #[serde(default)]
+    pub adaptive_course_checks: bool,
     // Older templates wrote these keys for the removed standalone guard.
     #[doc(hidden)]
     #[serde(default, rename = "pre_exec_bash_read")]
@@ -342,6 +345,7 @@ impl Default for FileConfig {
             enable_consult_tool: default_enable_consult_tool(),
             enable_doc_tools: default_enable_doc_tools(),
             course_check_interval_turns: default_course_check_interval_turns(),
+            adaptive_course_checks: false,
             _legacy_pre_exec_bash_read: None,
             _legacy_guard_fallback: None,
             _legacy_guard_timeout_ms: None,
@@ -456,6 +460,7 @@ pub struct Settings {
     pub enable_consult_tool: bool,
     pub enable_doc_tools: bool,
     pub course_check_interval_turns: u32,
+    pub adaptive_course_checks: bool,
 }
 
 impl Settings {
@@ -594,6 +599,7 @@ impl Settings {
             per_turn_judge: file.per_turn_judge,
             enable_consult_tool: file.enable_consult_tool,
             enable_doc_tools: file.enable_doc_tools,
+            adaptive_course_checks: file.adaptive_course_checks,
             course_check_interval_turns: file.course_check_interval_turns,
         })
     }
@@ -635,6 +641,7 @@ impl Settings {
             per_turn_judge: false,
             enable_consult_tool: true,
             enable_doc_tools: false,
+            adaptive_course_checks: false,
             course_check_interval_turns: 6,
         }
     }

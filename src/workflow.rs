@@ -74,6 +74,7 @@ pub struct Workflow {
     /// Tool steps in `execute` since the last `jev_course_check` (or the
     /// last nudge). Drives the periodic course-alignment nudge.
     pub tool_steps_since_course_check: u32,
+    failed_checks: u32,
     /// Monotonic counter bumped on `jev_reaim` and `/jev reset` so in-flight
     /// judge calls cannot overwrite a reset or reaimed workflow state.
     pub epoch: u64,
@@ -114,6 +115,7 @@ impl Default for Workflow {
             workspace: String::new(),
             triage: None,
             tool_steps_since_course_check: 0,
+            failed_checks: 0,
             epoch: 0,
             generation: 0,
         }
@@ -278,6 +280,7 @@ pub fn note_triage(state: &mut Workflow, task_summary: &str, classification: &st
 /// misaligned answer counts like one raw stop signal so an unanswered
 /// drift escalates on its own.
 pub fn note_course(state: &mut Workflow, aligned: bool) {
+    state.failed_checks = 0;
     state.tool_steps_since_course_check = 0;
     if aligned {
         state.consecutive_stop_signals = 0;
@@ -293,6 +296,7 @@ pub fn note_course(state: &mut Workflow, aligned: bool) {
 pub fn note_reaim(state: &mut Workflow, new_goal: &str) {
     state.epoch = state.epoch.wrapping_add(1);
     state.pinned_prompt = pin_goal(new_goal);
+    state.failed_checks = 0;
     state.approved_requirements = None;
     state.approved_plan = None;
     state.triage = Some("staged".to_string());
@@ -340,7 +344,7 @@ pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) 
     } else {
         mutated || is_mutating(tool, command)
     };
-    let pure_verifier = is_pure_verifier(command);
+    let pure_verifier = policy::is_shell_tool(tool) && is_pure_verifier(command);
     if mutating {
         // A pure verifier is classified as mutating only because it is not a
         // read-only inspection; it must not re-dirty the tree it just checked.
@@ -349,10 +353,18 @@ pub fn note_post(state: &mut Workflow, settings: &Settings, note: PostNote<'_>) 
         }
         state.consecutive_stop_signals = 0;
     }
-    if policy::is_check_command(command) {
-        let code = exit_code.unwrap_or(if mutating { 1 } else { 0 });
-        if code == 0 && pure_verifier {
-            state.dirty_since_last_verification = false;
+    if pure_verifier {
+        match exit_code {
+            Some(0) => {
+                state.dirty_since_last_verification = false;
+                state.failed_checks = 0;
+            }
+            // Count only while the task is in Execute. A check that ran during
+            // planning must not arm an Execute nudge for a different stage.
+            Some(_) if state.stage == Stage::Execute => {
+                state.failed_checks = state.failed_checks.saturating_add(1);
+            }
+            Some(_) | None => {}
         }
     }
     let aligned = plan_aligned(state.approved_plan.as_deref(), command, output_tail);
@@ -394,10 +406,20 @@ fn course_check_nudge(state: &mut Workflow, settings: &Settings) -> Option<Strin
     {
         return None;
     }
+    if settings.adaptive_course_checks && state.failed_checks < 2 {
+        return None;
+    }
     if state.tool_steps_since_course_check < settings.course_check_interval_turns {
         return None;
     }
     state.tool_steps_since_course_check = 0;
+    if settings.adaptive_course_checks {
+        state.failed_checks = 0;
+        return Some(
+            "Two verification runs failed. Compare their first failing assertions. If the cause remains unclear, call jev_course_check with the failure and the next hypothesis before retrying."
+                .into(),
+        );
+    }
     Some(
         "Course check due: call jev_course_check with your current step and recent files so the supervisor can confirm you are still on the approved plan.".to_string(),
     )
@@ -1502,6 +1524,9 @@ fn is_pure_verifier(command: &str) -> bool {
     if stripped.is_empty() || policy::has_unquoted_gt_or_bg(stripped) {
         return false;
     }
+    if !policy::status_covers_all_segments(stripped) {
+        return false;
+    }
     let segments = policy::segments(stripped);
     let mut saw_verifier = false;
     for segment in segments {
@@ -2251,6 +2276,107 @@ mod tests {
         };
         note_reaim(&mut bypassed, "another goal");
         assert_eq!(bypassed.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn a_piped_or_unrun_verifier_does_not_clear_dirty() {
+        let settings = staged();
+        let mut state = Workflow {
+            dirty_since_last_verification: true,
+            ..Workflow::default()
+        };
+        for command in [
+            "cargo test | tail -n 20",
+            "cargo test || true",
+            "set -e\ncargo test",
+            "cargo test --help",
+            "cargo test --no-run",
+        ] {
+            note_post(
+                &mut state,
+                &settings,
+                PostNote {
+                    tool: "bash",
+                    command,
+                    mutated: false,
+                    exit_code: Some(0),
+                    output_tail: "",
+                    raw_stop: false,
+                },
+            );
+            assert!(
+                state.dirty_since_last_verification,
+                "{command} cleared dirty"
+            );
+        }
+        note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "bash",
+                command: "git status --short && cargo test",
+                mutated: false,
+                exit_code: Some(0),
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(!state.dirty_since_last_verification);
+    }
+
+    #[test]
+    fn adaptive_course_nudge_waits_for_two_failed_verifiers() {
+        let mut settings = staged();
+        settings.adaptive_course_checks = true;
+        settings.course_check_interval_turns = 4;
+        let mut state = Workflow {
+            stage: Stage::Execute,
+            ..Workflow::default()
+        };
+        let fail = || PostNote {
+            tool: "bash",
+            command: "cargo test",
+            mutated: false,
+            exit_code: Some(1),
+            output_tail: "assertion failed",
+            raw_stop: false,
+        };
+        let read = || PostNote {
+            tool: "read",
+            command: "",
+            mutated: false,
+            exit_code: None,
+            output_tail: "",
+            raw_stop: false,
+        };
+        assert!(note_post(&mut state, &settings, fail()).steer.is_none());
+        assert!(note_post(&mut state, &settings, read()).steer.is_none());
+        assert!(note_post(&mut state, &settings, read()).steer.is_none());
+        let nudged = note_post(&mut state, &settings, fail());
+        let steer = nudged.steer.expect("two failures after the cooldown");
+        assert!(steer.contains("Two verification runs failed"), "{steer}");
+        assert_eq!(state.failed_checks, 0);
+
+        // A success between failures restarts the pair, and the default
+        // schedule still nudges on the interval alone.
+        settings.adaptive_course_checks = false;
+        settings.course_check_interval_turns = 1;
+        let update = note_post(
+            &mut state,
+            &settings,
+            PostNote {
+                tool: "read",
+                command: "",
+                mutated: false,
+                exit_code: None,
+                output_tail: "",
+                raw_stop: false,
+            },
+        );
+        assert!(update
+            .steer
+            .as_deref()
+            .is_some_and(|text| text.contains("jev_course_check")));
     }
 
     #[test]

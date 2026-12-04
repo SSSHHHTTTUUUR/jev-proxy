@@ -797,6 +797,38 @@ pub(crate) fn segments(command: &str) -> Vec<&str> {
     out
 }
 
+/// A single exit status covers every segment only for an `&&` list.
+///
+/// `;`, newlines, `|`, `||`, and background `&` report the last segment (or
+/// nothing, for a background job). A `#` comment hides the rest of the line,
+/// so the status no longer describes the text we classified. Quoted
+/// metacharacters do not split the command.
+pub(crate) fn status_covers_all_segments(command: &str) -> bool {
+    let mut scanner = QuoteScanner::default();
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < command.len() {
+        let (ctx, next) = scanner.step(command, i);
+        if ctx == QuoteCtx::Plain {
+            if command[i..].starts_with("&&") {
+                // Both ampersands are plain. Skipping them does not change
+                // quote state, and the next `step` starts after the operator.
+                i += 2;
+                continue;
+            }
+            let byte = bytes[i];
+            if byte == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+                return false;
+            }
+            if matches!(byte, b'|' | b';' | b'&' | b'\n') {
+                return false;
+            }
+        }
+        i = next;
+    }
+    true
+}
+
 pub(crate) fn tokenize(command: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -1328,6 +1360,14 @@ fn verifier_tokens(tokens: &[String], depth: u8) -> bool {
         return payload_segments.len() == 1
             && verifier_tokens(&tokenize(payload_segments[0]), depth.saturating_add(1));
     }
+    if tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "-h" | "--help" | "-V" | "--version" | "--list" | "--no-run" | "--dry-run"
+        )
+    }) {
+        return false;
+    }
     let unwrapped = unwrap_command_tokens(tokens);
     let Some(head) = unwrapped.first().map(|token| command_base(token)) else {
         return false;
@@ -1450,25 +1490,6 @@ fn nix_verifier(tokens: &[String], depth: u8) -> bool {
         }
         _ => false,
     }
-}
-
-/// Build, test, lint, or check commands recorded in the post-edit ledger.
-pub fn is_check_command(command: &str) -> bool {
-    if is_verifier(command) {
-        return true;
-    }
-    let lower = command.to_ascii_lowercase();
-    const NEEDLES: &[&str] = &[
-        "cargo build",
-        "npm test",
-        "pnpm test",
-        "yarn test",
-        "pytest",
-        "go test",
-        "npm run lint",
-        "nix build",
-    ];
-    NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
 pub fn command_from_args(tool: &str, args: &serde_json::Value) -> String {
@@ -1651,6 +1672,23 @@ mod tests {
     }
 
     #[test]
+    fn status_covers_only_an_and_list() {
+        assert!(status_covers_all_segments("git status && cargo test"));
+        assert!(status_covers_all_segments("echo 'a | b && c; d'"));
+        assert!(status_covers_all_segments(
+            "cargo test -- --exact 'foo#bar'"
+        ));
+        assert!(!status_covers_all_segments("cargo test | tail -n 20"));
+        assert!(!status_covers_all_segments("cargo test || true"));
+        assert!(!status_covers_all_segments("cargo test; true"));
+        assert!(!status_covers_all_segments("set -e\ncargo test"));
+        assert!(!status_covers_all_segments("cargo test &"));
+        assert!(!status_covers_all_segments(
+            "cargo test # then cargo clippy"
+        ));
+    }
+
+    #[test]
     fn build_local_is_not_a_verifier() {
         assert!(is_verifier("cargo test -p jev-proxy"));
         assert!(is_verifier("cargo clippy --locked"));
@@ -1668,6 +1706,11 @@ mod tests {
         assert!(!is_verifier("sh -c 'cargo test && rm -f src/tmp.rs'"));
         assert!(!is_verifier("cargo test-helper"));
         assert!(!is_verifier("cargo run -- test"));
+        // Listing, help, and dry runs do not execute the suite.
+        assert!(!is_verifier("cargo test --help"));
+        assert!(!is_verifier("cargo test -- --list"));
+        assert!(!is_verifier("cargo test --no-run"));
+        assert!(is_verifier("cargo test -- --exact status_covers"));
 
         // Leading assignments and wrappers are unwrapped first.
         assert!(is_verifier("FOO=1 cargo test"));

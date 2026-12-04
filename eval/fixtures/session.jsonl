@@ -1,0 +1,15 @@
+{"type":"turn/start","seq":803,"data":{"turn":2}}
+{"type":"step/start","seq":805,"data":{"turn":2,"step":1}}
+{"type":"assistant/message","seq":807,"data":{"turn":2,"step":1,"usage":{"inputTokens":748,"outputTokens":189,"totalTokens":154025,"cacheReadTokens":153088}}}
+{"type":"tool/call","seq":808,"data":{"turn":2,"step":1,"name":"read","callId":"call-1","arguments":"{\"file_path\": \"item-1\"}"}}
+{"type":"tool/result","seq":809,"data":{"turn":2,"step":1,"message":{"role":"tool","toolCallId":"call-1","isError":false}}}
+{"type":"step/end","seq":810,"data":{"turn":2,"step":1}}
+{"type":"step/start","seq":811,"data":{"turn":2,"step":2}}
+{"type":"assistant/message","seq":812,"data":{"turn":2,"step":2,"usage":{"inputTokens":595,"outputTokens":268,"totalTokens":154591,"cacheReadTokens":153728}}}
+{"type":"tool/call","seq":813,"data":{"turn":2,"step":2,"name":"edit","callId":"call-2","arguments":"{\"file_path\": \"item-2\", \"old_string\": \"item-3\", \"new_string\": \"item-4\"}"}}
+{"type":"tool/result","seq":814,"data":{"turn":2,"step":2,"message":{"role":"tool","toolCallId":"call-2","isError":false}}}
+{"type":"step/end","seq":815,"data":{"turn":2,"step":2}}
+{"type":"step/start","seq":816,"data":{"turn":2,"step":3}}
+{"type":"assistant/message","seq":817,"data":{"turn":2,"step":3,"usage":{"inputTokens":380,"outputTokens":4,"totalTokens":154624,"cacheReadTokens":154240}}}
+{"type":"step/end","seq":818,"data":{"turn":2,"step":3}}
+{"type":"turn/end","seq":819,"data":{"turn":2,"reason":{"kind":"completed"}}}

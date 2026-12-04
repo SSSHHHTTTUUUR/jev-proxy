@@ -138,3 +138,7 @@ enable_doc_tools = false
 # In execute, nudge a jev_course_check call after this many tool steps
 # without one. 0 disables the nudge.
 course_check_interval_turns = 6
+
+# Opt in to course nudges only after two failed verifier runs within Execute.
+# The interval above also sets the minimum tool steps between nudges.
+adaptive_course_checks = false
