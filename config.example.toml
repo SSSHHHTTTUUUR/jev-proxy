@@ -74,20 +74,14 @@ advisory_cooldown_turns = 10
 # do not count. A turn with edit or write resets the streak.
 read_only_streak_turns = 15
 
-# Inline verdict badge in the worker's own SSE stream. dsh-tui renders it
-# without any plugin or patch:
-#   off  — never inject; the byte stream stays untouched
-#   stop — when Jev intervenes (advisory/enforce), or when its raw choice is
-#          "stop" and the dominant signal reached its threshold (default)
-#   all  — every answered checkpoint, including "continue"
+# Optional display in assistant text. Takes effect only with
+# tui_field = "content" and per_turn_judge = true.
+# "stop" displays interventions, "all" displays all answered checkpoints,
+# and "off" leaves the stream unchanged.
 tui_notice = "stop"
 
-# Where the visual badge is delivered:
-#   auto      — reasoning_content for shadow, continue, and advisory badges
-#               (default). delta.content is used only by a synthetic enforce
-#               replacement, so the badge stays out of the next worker prompt.
-#   reasoning — always delta.reasoning_content (collapsible thinking block)
-#   content   — always delta.content (main chat transcript)
+# auto and legacy reasoning keep visual badge text out of provider reasoning.
+# content explicitly adds it to the assistant transcript.
 tui_field = "auto"
 
 # Uncomment to override. Default is $XDG_STATE_HOME/jev-proxy/verdicts.jsonl
@@ -112,9 +106,9 @@ openrouter_fallback = false
 expected_worker_model = "deepseek-v4.1-flash"
 enforce_pinned_model = "warn"
 
-# Staged supervisor: idle -> requirements -> plan -> execute.
-# off skips the plan gate. Safety blocks stay on.
-workflow_mode = "staged"
+# Opt in with "staged" to require requirements and plan approval on complex
+# tasks. Safety blocks apply in every workflow mode.
+workflow_mode = "off"
 require_plan_before_write = true
 consecutive_stop_escalate = 3
 
