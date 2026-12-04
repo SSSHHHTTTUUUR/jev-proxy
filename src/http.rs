@@ -311,13 +311,13 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
         capture_request_meta(&app, &body);
     }
     let body_text = String::from_utf8_lossy(&body);
-    let pin_notice = if checkpoint {
+    let pin_warning = if checkpoint {
         match reject_unpinned_model(&app, &body) {
             Ok(notice) => notice,
             Err(response) => return *response,
         }
     } else {
-        None
+        false
     };
     // Consume a pending enforcement atomically with the state read: exactly
     // one checkpoint request can carry a verdict, and a reset that bumps the
@@ -378,19 +378,8 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
             };
             let header = notice.badge();
             let text = format!("{header}\n\n{}", sse::correction(hit.kind, &detail));
-            // The replacement body is the worker's next assistant message, so
-            // it stays in content. Mirror the header into reasoning only when
-            // the user forced that field. `auto` must not also copy it there:
-            // visual badges already use reasoning, and a second copy would
-            // duplicate the synthetic turn.
-            let reasoning =
-                (app.inner.settings.tui_field == TuiField::Reasoning).then(|| header.clone());
-            return sse::synthetic(
-                family(&path),
-                &text,
-                reasoning.as_deref(),
-                sse::wants_stream(&body),
-            );
+            // The correction belongs in the assistant content.
+            return sse::synthetic(family(&path), &text, None, sse::wants_stream(&body));
         }
     }
 
@@ -429,7 +418,8 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
     // straight through with zero added latency. Deterministic enforcement
     // still runs on the request body before forwarding.
     let notice_rx = if checkpoint && app.inner.settings.per_turn_judge {
-        let wants_badge = sse::wants_stream(&body)
+        let wants_badge = app.inner.settings.tui_field == TuiField::Content
+            && sse::wants_stream(&body)
             && family(&path) == Family::Chat
             && app.inner.settings.tui_notice != TuiNotice::Off;
         spawn_judge(&app, checkpoint_name(&body_text), wants_badge)
@@ -445,7 +435,7 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
         notice_rx,
         app.inner.settings.tui_field,
         checkpoint,
-        pin_notice,
+        pin_warning,
     )
     .await
     {
@@ -472,7 +462,7 @@ async fn forward_request(
     notice_rx: Option<oneshot::Receiver<Option<Notice>>>,
     tui_field: TuiField,
     checkpoint: bool,
-    pin_notice: Option<String>,
+    pin_warning: bool,
 ) -> anyhow::Result<axum::response::Response> {
     let (origin, key) =
         route_for(&app.inner.settings, &body).map_err(|reason| anyhow::anyhow!("{reason}"))?;
@@ -508,19 +498,8 @@ async fn forward_request(
     let rest = upstream_stream.map(|chunk| {
         chunk.map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })
     });
-    let event_stream = upstream_headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("event-stream"));
-    let pin = event_stream.then_some(pin_notice).flatten().map(|notice| {
-        Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>(Bytes::from(sse::reasoning_event(
-            &notice,
-        )))
-    });
     let head = first_chunk.map(Ok::<Bytes, Box<dyn std::error::Error + Send + Sync>>);
-    let stream = futures_util::stream::iter(pin)
-        .chain(futures_util::stream::iter(head))
-        .chain(rest);
+    let stream = futures_util::stream::iter(head).chain(rest);
     let body = match notice_rx {
         Some(receiver) => Body::from_stream(sse::with_notice(stream, receiver, tui_field)),
         None => Body::from_stream(stream),
@@ -528,10 +507,13 @@ async fn forward_request(
     let mut response = axum::response::Response::builder().status(status);
     if let Some(headers) = response.headers_mut() {
         for (name, value) in upstream_headers.iter() {
-            if forward_response_header(name) {
+            if name != "x-jev-model-pin" && forward_response_header(name) {
                 headers.append(name, value.clone());
             }
         }
+    }
+    if pin_warning {
+        response = response.header("x-jev-model-pin", "warn");
     }
     Ok(response.body(body)?)
 }
@@ -839,10 +821,10 @@ fn floating_alias(model: &str) -> bool {
 fn reject_unpinned_model(
     app: &ProxyApp,
     body: &[u8],
-) -> Result<Option<String>, Box<axum::response::Response>> {
+) -> Result<bool, Box<axum::response::Response>> {
     let expected = app.inner.settings.expected_worker_model.trim();
     if expected.is_empty() || app.inner.settings.enforce_pinned_model == ModelPin::Off {
-        return Ok(None);
+        return Ok(false);
     }
     let model = serde_json::from_slice::<Value>(body)
         .ok()
@@ -854,7 +836,7 @@ fn reject_unpinned_model(
         })
         .unwrap_or_default();
     if model.is_empty() || worker_model_pinned(expected, &model) {
-        return Ok(None);
+        return Ok(false);
     }
     let message = format!(
         "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-jev route is opencode-go deepseek-v4.1-flash"
@@ -882,16 +864,11 @@ fn reject_unpinned_model(
     if app.inner.settings.enforce_pinned_model == ModelPin::Block {
         return Err(Box::new(plain(StatusCode::CONFLICT, &message)));
     }
-    // The verdict log above records every mismatched turn, but the visual
-    // badge lands in `reasoning_content`, which interleaved-thinking models
-    // receive back and would start duplicating inside their chain of
-    // thought. Emit it once per session per mismatched model.
-    if app.inner.settings.tui_notice != TuiNotice::Off
-        && lock(&app.inner.pin_warned).insert(model.clone())
-    {
-        return Ok(Some(format!("[jev: {message}]")));
-    }
-    Ok(None)
+    // Keep the one-shot notification outside the model transcript.
+    Ok(
+        app.inner.settings.tui_notice != TuiNotice::Off
+            && lock(&app.inner.pin_warned).insert(model),
+    )
 }
 
 fn route_for<'a>(settings: &'a Settings, body: &[u8]) -> Result<(&'a str, &'a str), String> {
@@ -1549,23 +1526,28 @@ async fn doc_review(
     .await;
     let (verdict, summary, findings) = match reviewed {
         Ok(parsed) => (parsed.verdict, parsed.summary, parsed.findings),
-        Err(workflow::ReviewError::InvalidVerdict(err)) => (
-            "FAIL".to_string(),
-            format!("{checkpoint} returned an invalid verdict"),
-            vec![workflow::Finding {
-                requirement: "document review".to_string(),
-                category: "unverified".to_string(),
-                detail: redact(&err),
-                required_fix:
-                    "Repeat the review or verify the excerpt against the requirements manually."
-                        .to_string(),
-            }],
-        ),
-        Err(workflow::ReviewError::Unavailable(err)) => (
-            "PASS".to_string(),
-            format!("{checkpoint} unavailable ({err}); failing open"),
-            Vec::new(),
-        ),
+        Err(error) => {
+            let (summary, detail) = match error {
+                workflow::ReviewError::InvalidVerdict(err) => {
+                    (format!("{checkpoint} returned an invalid verdict"), err)
+                }
+                workflow::ReviewError::Unavailable(err) => {
+                    (format!("{checkpoint} unavailable"), err)
+                }
+            };
+            (
+                "FAIL".to_string(),
+                summary,
+                vec![workflow::Finding {
+                    requirement: "document review".to_string(),
+                    category: "unverified".to_string(),
+                    detail: redact(&detail),
+                    required_fix:
+                        "Repeat the review or verify the excerpt against the requirements manually."
+                            .to_string(),
+                }],
+            )
+        }
     };
     log_hook(
         app,

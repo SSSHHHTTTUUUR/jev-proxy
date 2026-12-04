@@ -352,7 +352,7 @@ async fn off_tui_notice_keeps_the_upstream_stream_byte_identical() {
 }
 
 #[tokio::test]
-async fn stop_tui_notice_badges_a_shadow_stop_in_reasoning_only() {
+async fn auto_notice_preserves_shadow_stream() {
     let origin = spawn_chat_origin().await;
     let decisions = spawn_decisions(vec![
         verdict("stop", 0.10, 0.10, 0.90),
@@ -375,20 +375,7 @@ async fn stop_tui_notice_badges_a_shadow_stop_in_reasoning_only() {
 
     let first = post_stream(&client, &app, &body).await;
     assert_valid_openai_sse(&first);
-    let reasoning = delta_text(&first, "reasoning_content");
-    assert!(
-        reasoning
-            .iter()
-            .any(|text| text.contains("[jev: continue (raw=stop)")),
-        "shadow stop was not badged in reasoning: {first}"
-    );
-    assert!(
-        delta_text(&first, "content")
-            .iter()
-            .all(|text| !text.contains("[jev:")),
-        "shadow badge leaked into the transcript: {first}"
-    );
-
+    assert_eq!(first, chat_sse_body());
     let second = post_stream(&client, &app, &body).await;
     assert_valid_openai_sse(&second);
     assert!(
@@ -407,7 +394,7 @@ async fn all_tui_notice_badges_continue_as_well() {
     settings.per_turn_judge = true;
     settings.verdicts_path = verdict_path("tui-all");
     settings.tui_notice = TuiNotice::All;
-    settings.tui_field = TuiField::Auto;
+    settings.tui_field = TuiField::Content;
     let app = serve(settings).await;
     let body = serde_json::json!({
         "stream": true,
@@ -416,7 +403,7 @@ async fn all_tui_notice_badges_continue_as_well() {
     let text = post_stream(&direct_client(), &app, &body).await;
     assert_valid_openai_sse(&text);
     assert!(
-        delta_text(&text, "reasoning_content")
+        delta_text(&text, "content")
             .iter()
             .any(|text| text.contains("[jev: continue (raw=continue)")),
         "all mode skipped a continue verdict: {text}"
@@ -485,7 +472,7 @@ async fn advise_below_drift_floor_stays_continue_and_keeps_the_latch() {
 }
 
 #[tokio::test]
-async fn advisory_verdict_emits_a_visible_reasoning_badge() {
+async fn auto_notice_preserves_advisory_stream() {
     let origin = spawn_chat_origin().await;
     let decisions = spawn_decisions(vec![verdict("stop", 0.20, 0.90, 0.05)]).await;
     let proxy = spawn_forward_proxy().await;
@@ -502,23 +489,11 @@ async fn advisory_verdict_emits_a_visible_reasoning_badge() {
     });
     let text = post_stream(&direct_client(), &app, &body).await;
     assert_valid_openai_sse(&text);
-    let reasoning = delta_text(&text, "reasoning_content");
-    assert!(
-        reasoning.iter().any(|text| text.contains(
-            "[jev: advisory (raw=stop) · loop=0.20 drift=0.90 premature=0.05] reason=drift"
-        )),
-        "advisory badge was not visible in reasoning: {text}"
-    );
-    assert!(
-        delta_text(&text, "content")
-            .iter()
-            .all(|text| !text.contains("[jev:")),
-        "auto advisory badge leaked into content: {text}"
-    );
+    assert_eq!(text, chat_sse_body());
 }
 
 #[tokio::test]
-async fn enforce_verdict_emits_a_content_badge_and_a_headed_synthetic_turn() {
+async fn enforce_verdict_replaces_only_the_next_turn() {
     let origin = spawn_chat_origin().await;
     let decisions = spawn_decisions(vec![verdict("stop", 0.10, 0.20, 0.88)]).await;
     let proxy = spawn_forward_proxy().await;
@@ -538,18 +513,7 @@ async fn enforce_verdict_emits_a_content_badge_and_a_headed_synthetic_turn() {
 
     let first = post_stream(&client, &app, &body).await;
     assert_valid_openai_sse(&first);
-    assert!(
-        delta_text(&first, "reasoning_content")
-            .iter()
-            .any(|text| text.contains("[jev: enforce (raw=stop)")),
-        "enforce badge was not visible in reasoning: {first}"
-    );
-    assert!(
-        delta_text(&first, "content")
-            .iter()
-            .all(|text| !text.contains("[jev:")),
-        "auto enforce badge leaked into the triggering turn: {first}"
-    );
+    assert_eq!(first, chat_sse_body());
     let lines = wait_for_verdicts(&log, 1).await;
     assert_eq!(lines[0]["action"], "enforce");
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -570,7 +534,7 @@ async fn enforce_verdict_emits_a_content_badge_and_a_headed_synthetic_turn() {
 }
 
 #[tokio::test]
-async fn reasoning_field_mirrors_the_enforce_header_into_the_thinking_block() {
+async fn legacy_reasoning_setting_preserves_reasoning_and_enforcement() {
     let origin = spawn_chat_origin().await;
     let decisions = spawn_decisions(vec![verdict("stop", 0.10, 0.20, 0.88)]).await;
     let proxy = spawn_forward_proxy().await;
@@ -590,23 +554,13 @@ async fn reasoning_field_mirrors_the_enforce_header_into_the_thinking_block() {
 
     let first = post_stream(&client, &app, &body).await;
     assert_valid_openai_sse(&first);
-    assert!(
-        delta_text(&first, "reasoning_content")
-            .iter()
-            .any(|text| text.contains("[jev: enforce (raw=stop)")),
-        "reasoning field was ignored: {first}"
-    );
+    assert_eq!(first, chat_sse_body());
     wait_for_verdicts(&log, 1).await;
     tokio::time::sleep(Duration::from_millis(40)).await;
 
     let second = post_stream(&client, &app, &body).await;
     assert_valid_openai_sse(&second);
-    assert!(
-        delta_text(&second, "reasoning_content")
-            .iter()
-            .any(|text| text.contains("[jev: enforce (raw=local)")),
-        "synthetic reasoning header is missing: {second}"
-    );
+    assert!(delta_text(&second, "reasoning_content").is_empty());
     assert!(
         delta_text(&second, "content")
             .first()
@@ -849,12 +803,7 @@ async fn unpinned_worker_model_warns_or_blocks() {
     )
     .await;
     assert!(warned.contains("worker-ok"), "{warned}");
-    assert!(warned.contains("not the pinned checkpoint"), "{warned}");
-    assert!(
-        warned.contains("opencode-go deepseek-v4.1-flash"),
-        "{warned}"
-    );
-    assert!(warned.contains("reasoning_content"), "{warned}");
+    assert_eq!(warned, chat_sse_body());
     let lines = wait_for_verdicts(&log, 1).await;
     assert!(lines.iter().any(|line| {
         line["action"] == "warn"
@@ -890,7 +839,7 @@ async fn unpinned_worker_model_warns_or_blocks() {
 }
 
 #[tokio::test]
-async fn pin_warning_reasoning_badge_is_one_shot_per_model() {
+async fn pin_warning_header_is_one_shot_per_model() {
     let origin = spawn_chat_origin().await;
     let decisions = spawn_decisions(vec![verdict("continue", 0.1, 0.1, 0.1)]).await;
     let proxy = spawn_forward_proxy().await;
@@ -909,16 +858,22 @@ async fn pin_warning_reasoning_badge_is_one_shot_per_model() {
         "reasoning_effort": "low",
         "messages": [{"role": "user", "content": "read-only audit"}]
     });
-    let first = post_stream(&client, &app, &body).await;
-    assert!(first.contains("worker-ok"), "{first}");
-    assert!(first.contains("reasoning_content"), "{first}");
-    assert!(first.contains("[jev: worker model"), "{first}");
-    // The second turn must not repeat the badge: interleaved-thinking
-    // models receive `reasoning_content` back and would duplicate it.
-    let second = post_stream(&client, &app, &body).await;
-    assert!(second.contains("worker-ok"), "{second}");
-    assert!(!second.contains("not the pinned checkpoint"), "{second}");
-    // The verdict log still records the mismatch on every turn.
+    for expected in [Some("warn"), None] {
+        let response = client
+            .post(format!("{app}/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get("x-jev-model-pin")
+                .and_then(|v| v.to_str().ok()),
+            expected
+        );
+        assert_eq!(response.text().await.unwrap(), chat_sse_body());
+    }
     let lines = wait_for_verdicts(&log, 2).await;
     let model_warns = lines
         .iter()
@@ -2491,7 +2446,7 @@ async fn consult_answers_each_kind_and_fails_open() {
 }
 
 #[tokio::test]
-async fn doc_tools_are_gated_bounded_and_fail_open() {
+async fn doc_tools_are_gated_bounded_and_report_unavailable_reviews() {
     let proxy = spawn_forward_proxy().await;
     // Disabled by default.
     let mut off = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
@@ -2560,7 +2515,7 @@ async fn doc_tools_are_gated_bounded_and_fail_open() {
         .unwrap();
     assert_eq!(huge.status(), StatusCode::BAD_REQUEST);
 
-    // A judge timeout fails open.
+    // A timed-out review cannot give the excerpt a passing verdict.
     let hang = spawn_hang().await;
     let mut hanging = Settings::for_test(&proxy, &hang, Mode::Shadow);
     hanging.enable_doc_tools = true;
@@ -2574,7 +2529,15 @@ async fn doc_tools_are_gated_bounded_and_fail_open() {
         &serde_json::json!({"excerpt": excerpt}),
     )
     .await;
-    assert_eq!(skipped["verdict"], "PASS", "{skipped}");
+    assert_eq!(skipped["verdict"], "FAIL", "{skipped}");
+    assert_eq!(
+        skipped["findings"][0]["category"], "unverified",
+        "{skipped}"
+    );
+    assert!(skipped["findings"][0]["required_fix"]
+        .as_str()
+        .unwrap()
+        .contains("manually"));
     assert!(
         skipped["summary"]
             .as_str()
@@ -3300,7 +3263,7 @@ async fn get_models_does_not_overwrite_pin_notice_or_request_meta() {
         }),
     )
     .await;
-    assert!(res.contains("not the pinned checkpoint"), "{res}");
+    assert_eq!(res, chat_sse_body());
     // Concurrent/subsequent non-checkpoint GET /models must not clear metadata.
     let _ = client.get(format!("{app}/models")).send().await.unwrap();
     let lines = wait_for_verdicts(&log, 1).await;

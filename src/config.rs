@@ -60,10 +60,10 @@ impl std::fmt::Display for TuiNotice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TuiField {
-    /// Content for interventions, reasoning for everything else.
+    /// Keep diagnostic badge text outside the worker stream.
     #[default]
     Auto,
-    /// Always append to the collapsible thinking block.
+    /// Legacy setting. Preserves provider reasoning like `Auto`.
     Reasoning,
     /// Always render in the main chat transcript.
     Content,

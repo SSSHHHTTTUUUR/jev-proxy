@@ -71,23 +71,22 @@ impl Notice {
         text
     }
 
-    /// `auto` puts every visual badge in `reasoning_content`. That block is
-    /// shown in the TUI and omitted from the next worker prompt. Synthetic
-    /// enforce replacements do not use this helper for their body; they
-    /// always write `delta.content`. `content` and `reasoning` force one field.
-    pub fn resolved_field(&self, configured: TuiField) -> TuiField {
+    /// Only `content` can carry a live badge. `auto` and `reasoning` keep
+    /// verdicts out of the worker-visible stream entirely; synthetic enforce
+    /// replacements do not use this helper for their body.
+    pub fn resolved_field(&self, configured: TuiField) -> Option<TuiField> {
         match configured {
-            TuiField::Auto => TuiField::Reasoning,
-            other => other,
+            TuiField::Content => Some(TuiField::Content),
+            TuiField::Auto | TuiField::Reasoning => None,
         }
     }
 
-    pub fn chunk(&self, configured: TuiField, template: Option<&Value>) -> String {
+    pub fn chunk(&self, configured: TuiField, template: Option<&Value>) -> Option<String> {
+        if self.resolved_field(configured) != Some(TuiField::Content) {
+            return None;
+        }
         let text = format!("\n\n{}", self.badge());
-        let delta = match self.resolved_field(configured) {
-            TuiField::Content => json!({"content": text}),
-            _ => json!({"reasoning_content": text}),
-        };
+        let delta = json!({"content": text});
         let id = template
             .and_then(|value| value.get("id"))
             .cloned()
@@ -115,7 +114,7 @@ impl Notice {
                 "finish_reason": null
             }]
         });
-        format!("data: {chunk}\n\n")
+        Some(format!("data: {chunk}\n\n"))
     }
 }
 
@@ -191,9 +190,9 @@ where
                     self.resolve_judge().await;
                     if !self.inserted {
                         if let Some(notice) = &self.notice {
-                            self.out.push_back(Bytes::from(
-                                notice.chunk(self.field, template.as_ref()),
-                            ));
+                            if let Some(badge) = notice.chunk(self.field, template.as_ref()) {
+                                self.out.push_back(Bytes::from(badge));
+                            }
                         }
                         self.inserted = true;
                     }
@@ -277,23 +276,6 @@ fn is_final_event(event: &[u8]) -> bool {
                 .iter()
                 .any(|choice| !choice["finish_reason"].is_null())
         })
-}
-
-/// One reasoning chunk whose text is exact. Audit skips and model-pin
-/// warnings use this so they are not reformatted by [`Notice::badge`].
-pub fn reasoning_event(text: &str) -> String {
-    let chunk = json!({
-        "id": "chatcmpl-jev",
-        "object": "chat.completion.chunk",
-        "created": 0,
-        "model": "jev-proxy",
-        "choices": [{
-            "index": 0,
-            "delta": {"reasoning_content": text},
-            "finish_reason": null
-        }]
-    });
-    format!("data: {chunk}\n\n")
 }
 
 pub fn synthetic(
@@ -485,6 +467,21 @@ mod tests {
         }
     }
 
+    async fn notice_output(events: &str, field: TuiField, notice: Option<Notice>) -> String {
+        let (tx, rx) = oneshot::channel();
+        tx.send(notice).unwrap();
+        let split = events.len() / 2;
+        let upstream = futures_util::stream::iter(vec![
+            Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&events.as_bytes()[..split])),
+            Ok(Bytes::copy_from_slice(&events.as_bytes()[split..])),
+        ]);
+        let chunks = with_notice(upstream, rx, field).collect::<Vec<_>>().await;
+        chunks
+            .into_iter()
+            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
+            .collect()
+    }
+
     #[test]
     fn badge_is_compact_and_auto_keeps_shadow_verdicts_in_reasoning() {
         let badge = notice("continue", None).badge();
@@ -492,74 +489,95 @@ mod tests {
             badge,
             "[jev: continue (raw=stop) · loop=0.10 drift=0.20 premature=0.90]"
         );
+        for field in [TuiField::Auto, TuiField::Reasoning] {
+            assert_eq!(
+                notice("continue", None).resolved_field(field),
+                None,
+                "{field:?} must not resolve to a badge field"
+            );
+            assert_eq!(
+                notice("advisory", Some("drift")).resolved_field(field),
+                None
+            );
+            assert!(notice("advisory", Some("drift"))
+                .chunk(field, None)
+                .is_none());
+        }
         assert_eq!(
-            notice("continue", None).resolved_field(TuiField::Auto),
-            TuiField::Reasoning
+            notice("enforce", Some("premature")).resolved_field(TuiField::Content),
+            Some(TuiField::Content)
         );
-        assert_eq!(
-            notice("advisory", Some("drift")).resolved_field(TuiField::Auto),
-            TuiField::Reasoning
-        );
-        assert_eq!(
-            notice("enforce", Some("premature")).resolved_field(TuiField::Auto),
-            TuiField::Reasoning
-        );
-        assert_eq!(
-            notice("advisory", Some("drift")).resolved_field(TuiField::Content),
-            TuiField::Content
-        );
+        assert!(notice("advisory", Some("drift"))
+            .chunk(TuiField::Content, None)
+            .unwrap()
+            .contains("[jev: advisory"));
     }
 
     #[test]
     fn a_badge_chunk_is_a_valid_openai_delta() {
         let template =
             json!({"id": "chatcmpl-up", "created": 7, "model": "m", "choices": [{"index": 0}]});
-        let text = notice("advisory", Some("drift")).chunk(TuiField::Content, Some(&template));
+        let text = notice("advisory", Some("drift"))
+            .chunk(TuiField::Content, Some(&template))
+            .unwrap();
         let data = text.strip_prefix("data: ").unwrap().trim_end();
         let value: Value = serde_json::from_str(data).unwrap();
         assert_eq!(value["id"], "chatcmpl-up");
         assert_eq!(value["created"], 7);
         assert!(value["choices"][0]["finish_reason"].is_null());
-        let delta = value["choices"][0]["delta"]["content"].as_str().unwrap();
-        assert!(delta.starts_with("\n\n[jev: advisory"));
-        assert!(delta.contains("reason=drift"));
+        let delta = &value["choices"][0]["delta"];
+        let content = delta["content"].as_str().unwrap();
+        assert!(content.starts_with("\n\n[jev: advisory"));
+        assert!(content.contains("reason=drift"));
+        assert!(delta.get("reasoning").is_none());
+        assert!(delta.get("reasoning_content").is_none());
 
-        let auto = notice("advisory", Some("drift")).chunk(TuiField::Auto, Some(&template));
-        let auto_value: Value =
-            serde_json::from_str(auto.strip_prefix("data: ").unwrap().trim_end()).unwrap();
-        let auto_delta = &auto_value["choices"][0]["delta"];
-        assert!(auto_delta.get("content").is_none() || auto_delta["content"].is_null());
-        let reasoning = auto_delta["reasoning_content"].as_str().unwrap();
-        assert!(reasoning.contains("[jev: advisory"));
+        for field in [TuiField::Auto, TuiField::Reasoning] {
+            assert!(
+                notice("advisory", Some("drift"))
+                    .chunk(field, Some(&template))
+                    .is_none(),
+                "{field:?} must not produce a badge chunk"
+            );
+        }
     }
 
     #[tokio::test]
     async fn the_notice_lands_before_finish_and_done_only_once() {
-        let (tx, rx) = oneshot::channel();
-        tx.send(Some(notice("continue", None))).unwrap();
         let events = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
-        let split = events.len() / 2;
-        let upstream = futures_util::stream::iter(vec![
-            Ok::<Bytes, std::io::Error>(Bytes::copy_from_slice(&events.as_bytes()[..split])),
-            Ok(Bytes::copy_from_slice(&events.as_bytes()[split..])),
-        ]);
-        let chunks = with_notice(upstream, rx, TuiField::Auto)
-            .collect::<Vec<_>>()
-            .await;
-        let text = chunks
-            .into_iter()
-            .map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
-            .collect::<String>();
-        let badge = text.find("[jev: continue").unwrap();
-        let finish = text.find("\"finish_reason\":\"stop\"").unwrap();
-        let done = text.rfind("[DONE]").unwrap();
+        let content =
+            notice_output(events, TuiField::Content, Some(notice("continue", None))).await;
+        let badge = content.find("[jev: continue").unwrap();
+        let finish = content.find("\"finish_reason\":\"stop\"").unwrap();
+        let done = content.find("[DONE]").unwrap();
         assert!(badge < finish && finish < done);
-        assert!(text.contains("\"reasoning_content\":\"\\n\\n[jev: continue"));
-        assert_eq!(text.matches("[jev: continue").count(), 1);
-        assert!(text.ends_with("data: [DONE]\n\n"));
+        assert!(content.contains("\"delta\":{\"content\":\"\\n\\n[jev: continue"));
+        assert_eq!(content.matches("[jev: continue").count(), 1);
+        assert_eq!(content.matches("[DONE]").count(), 1);
+        assert!(content.ends_with("data: [DONE]\n\n"));
+
+        let done_only = "data: [DONE]\n\n";
+        let content =
+            notice_output(done_only, TuiField::Content, Some(notice("continue", None))).await;
+        let badge = content.find("[jev: continue").unwrap();
+        let done = content.find("[DONE]").unwrap();
+        assert!(badge < done);
+        assert_eq!(content.matches("[jev: continue").count(), 1);
+        assert_eq!(content.matches("[DONE]").count(), 1);
+        assert!(content.ends_with(done_only));
+
+        for field in [TuiField::Auto, TuiField::Reasoning] {
+            let output = notice_output(events, field, Some(notice("continue", None))).await;
+            assert_eq!(
+                output, events,
+                "{field:?} must pass upstream through unchanged"
+            );
+            assert!(!output.contains("[jev: continue"));
+            assert_eq!(output.matches("[DONE]").count(), 1);
+        }
     }
 }
