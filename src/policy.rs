@@ -867,19 +867,13 @@ fn stage_strips_cut(unwrapped: &[String]) -> bool {
             match name {
                 "delimiter" => match value {
                     Some("=") => delimiter = true,
-                    None => {
-                        if unwrapped.get(i + 1).map(String::as_str) == Some("=") {
-                            delimiter = true;
-                            i += 1;
-                        }
+                    None if unwrapped.get(i + 1).map(String::as_str) == Some("=") => {
+                        delimiter = true;
+                        i += 1;
                     }
                     _ => {}
                 },
-                "fields" => {
-                    if value == Some("1") {
-                        field_one = true;
-                    }
-                }
+                "fields" if value == Some("1") => field_one = true,
                 _ => {}
             }
             i += 1;
@@ -1381,8 +1375,7 @@ fn mass_removal_equivalent(command: &str, workspace: Option<&str>) -> bool {
                     if let Some(destination) = unwrapped
                         .iter()
                         .skip(1)
-                        .filter(|token| !token.starts_with('-'))
-                        .next_back()
+                        .rfind(|token| !token.starts_with('-'))
                     {
                         if removal_target_denied(destination, workspace) {
                             return true;
