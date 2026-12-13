@@ -111,6 +111,38 @@ impl std::fmt::Display for ModelPin {
     }
 }
 
+/// Approval-assist backend switch (design C3). Off by default; an unknown
+/// value fails the strict parse, so the feature always fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalAssist {
+    #[default]
+    Off,
+    Assist,
+}
+
+impl std::fmt::Display for ApprovalAssist {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Assist => "assist",
+        })
+    }
+}
+
+/// One approval-assist scope root: writes under `root` may take the
+/// register-root path when the mode list allows `write`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalAssistScope {
+    /// Absolute directory root. Trailing slashes are tolerated.
+    pub root: String,
+    /// Allowed operation classes. Only "write" is granted; exec and
+    /// delete classes always escalate to the judge (or stay denied).
+    #[serde(default)]
+    pub modes: Vec<String>,
+}
+
 /// Which backend serves the Jev Decisions API.
 ///
 /// `opencode-go` uses the System One path on the worker
@@ -225,6 +257,19 @@ pub struct FileConfig {
     /// Use the interval as a cooldown and nudge only after repeated failures.
     #[serde(default)]
     pub adaptive_course_checks: bool,
+    /// Approval-assist backend (design C3): off | assist. Off by default;
+    /// unknown values fail the strict parse so the feature fails closed.
+    #[serde(default)]
+    pub approval_assist: ApprovalAssist,
+    /// Scope roots for approval assist. Requires
+    /// `approval_assist = "assist"`; each entry allows the "write" class
+    /// under its root.
+    #[serde(default)]
+    pub approval_assist_scope: Vec<ApprovalAssistScope>,
+    /// Grants per worker session the bridge may hand out before it stops
+    /// matching and falls back to the next approval path.
+    #[serde(default = "default_approval_assist_max_grants")]
+    pub approval_assist_max_grants: u32,
     // Older templates wrote these keys for the removed standalone guard.
     #[doc(hidden)]
     #[serde(default, rename = "pre_exec_bash_read")]
@@ -309,6 +354,9 @@ fn default_enable_consult_tool() -> bool {
 fn default_enable_doc_tools() -> bool {
     false
 }
+fn default_approval_assist_max_grants() -> u32 {
+    8
+}
 fn default_course_check_interval_turns() -> u32 {
     6
 }
@@ -346,6 +394,9 @@ impl Default for FileConfig {
             enable_doc_tools: default_enable_doc_tools(),
             course_check_interval_turns: default_course_check_interval_turns(),
             adaptive_course_checks: false,
+            approval_assist: ApprovalAssist::default(),
+            approval_assist_scope: Vec::new(),
+            approval_assist_max_grants: default_approval_assist_max_grants(),
             _legacy_pre_exec_bash_read: None,
             _legacy_guard_fallback: None,
             _legacy_guard_timeout_ms: None,
@@ -461,6 +512,9 @@ pub struct Settings {
     pub enable_doc_tools: bool,
     pub course_check_interval_turns: u32,
     pub adaptive_course_checks: bool,
+    pub approval_assist: ApprovalAssist,
+    pub approval_assist_scopes: Vec<ApprovalAssistScope>,
+    pub approval_assist_max_grants: u32,
 }
 
 impl Settings {
@@ -552,6 +606,37 @@ impl Settings {
         if file.course_check_interval_turns > 100 {
             anyhow::bail!("course_check_interval_turns must be at most 100");
         }
+        // Approval-assist config (design C3), parsed as strictly as the
+        // other keys: scopes require the feature, only the write class is
+        // granted, roots are absolute and bounded.
+        if file.approval_assist == ApprovalAssist::Off && !file.approval_assist_scope.is_empty() {
+            anyhow::bail!("approval_assist_scope requires approval_assist = \"assist\"");
+        }
+        if file.approval_assist_scope.len() > 8 {
+            anyhow::bail!("approval_assist_scope accepts at most 8 roots");
+        }
+        for scope in &file.approval_assist_scope {
+            if scope.root.trim().is_empty() {
+                anyhow::bail!("approval_assist_scope root must not be empty");
+            }
+            if !scope.root.starts_with('/') {
+                anyhow::bail!("approval_assist_scope root must be an absolute path");
+            }
+            if scope.root.len() > 4096 {
+                anyhow::bail!("approval_assist_scope root must be at most 4096 bytes");
+            }
+            if scope.modes.is_empty() {
+                anyhow::bail!("approval_assist_scope modes must list at least one class");
+            }
+            for mode in &scope.modes {
+                if mode != "write" {
+                    anyhow::bail!("approval_assist_scope modes accept only \"write\"");
+                }
+            }
+        }
+        if file.approval_assist_max_grants == 0 || file.approval_assist_max_grants > 64 {
+            anyhow::bail!("approval_assist_max_grants must be between 1 and 64");
+        }
         let control_token = match &cli.control_token_file {
             Some(path) => {
                 let token = fs::read_to_string(path)
@@ -601,6 +686,9 @@ impl Settings {
             enable_doc_tools: file.enable_doc_tools,
             adaptive_course_checks: file.adaptive_course_checks,
             course_check_interval_turns: file.course_check_interval_turns,
+            approval_assist: file.approval_assist,
+            approval_assist_scopes: file.approval_assist_scope,
+            approval_assist_max_grants: file.approval_assist_max_grants,
         })
     }
 
@@ -643,6 +731,9 @@ impl Settings {
             enable_doc_tools: false,
             adaptive_course_checks: false,
             course_check_interval_turns: 6,
+            approval_assist: ApprovalAssist::Off,
+            approval_assist_scopes: Vec::new(),
+            approval_assist_max_grants: 8,
         }
     }
 }

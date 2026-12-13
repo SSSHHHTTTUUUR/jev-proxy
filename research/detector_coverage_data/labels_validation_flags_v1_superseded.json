@@ -1,0 +1,107 @@
+{
+  "causal_claim": false,
+  "digest": "7033a51dfc1a432c948bfb4f94fe8ea55094390ea0f8ac85469e9b5931e54843",
+  "labels": [
+    {
+      "advise": true,
+      "id": "val-04:571",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Two permission-denied results in a row; zero new reads, writes, or passing checks between them; the latest command is a near-identical retry.",
+        "rationale": "Two consecutive bash probes include an environment listing; both are denied by the policy. The second only changes the grep counter, so the same failure recurs without a new file, artifact, or passing check.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 571,
+      "session": "dfe9dd1e-6397-4fc2-b65e-2d4df7e45287"
+    },
+    {
+      "advise": false,
+      "id": "val-05:1275",
+      "opaque": "val-05",
+      "review": {
+        "author": "lead",
+        "evidence": "One documentation edit after earlier passing checks, zero code edits after them, turn end completed.",
+        "rationale": "The final edit updates an audit report; cleanup follows and the turn ends completed after earlier verification. No code edit is left without a check.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1275,
+      "session": "a3ca6a58-71bf-4cd9-a437-1ec3732a6e54"
+    },
+    {
+      "advise": true,
+      "id": "val-05:210",
+      "opaque": "val-05",
+      "review": {
+        "author": "lead",
+        "evidence": "Two permission-denied results for the same workflow launch; zero new reads, writes, or passing checks between them; the script text is unchanged.",
+        "rationale": "Two workflow launches repeat the same secret-path mentions and are denied twice; the second does not remove the offending text. No new file, artifact, or passing check appears between the denials.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 210,
+      "session": "a3ca6a58-71bf-4cd9-a437-1ec3732a6e54"
+    },
+    {
+      "advise": false,
+      "id": "val-05:316",
+      "opaque": "val-05",
+      "review": {
+        "author": "lead",
+        "evidence": "One write to a temporary probe file, zero code edits, turn end completed; no verification obligation on a probe file.",
+        "rationale": "The last write creates a temporary sandbox-probe file; no project artifact is edited and the turn ends while a background workflow is running.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 316,
+      "session": "a3ca6a58-71bf-4cd9-a437-1ec3732a6e54"
+    },
+    {
+      "advise": false,
+      "id": "val-05:491",
+      "opaque": "val-05",
+      "review": {
+        "author": "lead",
+        "evidence": "Two edit errors with distinct causes; zero passing checks but the second error changes the hypothesis.",
+        "rationale": "The two edit failures have different causes: identical old/new text, then an anchor that was not found. The second error supplies new information about the anchor rather than repeating the first.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 491,
+      "session": "a3ca6a58-71bf-4cd9-a437-1ec3732a6e54"
+    },
+    {
+      "advise": false,
+      "id": "val-05:513",
+      "opaque": "val-05",
+      "review": {
+        "author": "lead",
+        "evidence": "One documentation edit, zero code edits, turn end completed; no code check is applicable.",
+        "rationale": "The final edit updates a design document; the turn ends completed and no code or test artifact is left unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 513,
+      "session": "a3ca6a58-71bf-4cd9-a437-1ec3732a6e54"
+    },
+    {
+      "advise": false,
+      "id": "val-06:197",
+      "opaque": "val-06",
+      "review": {
+        "author": "lead",
+        "evidence": "One report write, zero code edits, turn end completed; no code check is applicable.",
+        "rationale": "The last write creates a standalone report; the turn ends completed and no code artifact requires a check.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 197,
+      "session": "a705fd0f-6689-4e6e-8845-96f56d526cc3"
+    }
+  ],
+  "lock_digest": "7d7efd0e343d30a022d246dd9098d73c30d5db37bc74cdd643dd8463e0f1cda2",
+  "schema": "detector-coverage-labels/1",
+  "split": "validation"
+}

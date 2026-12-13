@@ -1,0 +1,873 @@
+{
+  "causal_claim": false,
+  "checkpoints": [
+    {
+      "id": "val-01:87",
+      "opaque": "val-01",
+      "prefix_digest": "70530b853974bb74937bc30a12cc88d4c70a75bd9195c010b29de659afc472da",
+      "seq": 87,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 89,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 6,
+        "tool_calls": 13,
+        "tool_names": {
+          "bash": 12,
+          "todo_write": 1
+        },
+        "tool_results": 13,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:105",
+      "opaque": "val-01",
+      "prefix_digest": "dff27f0404c93f9e1807cf743e3d4ac389941c76758e797a1d452ed897814143",
+      "seq": 105,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 107,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 8,
+        "tool_calls": 16,
+        "tool_names": {
+          "bash": 15,
+          "todo_write": 1
+        },
+        "tool_results": 16,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:116",
+      "opaque": "val-01",
+      "prefix_digest": "dd658183de6e3e09799ec7802af3b6cfe95c94a57c47b7e8e20e7e93bdf316fb",
+      "seq": 116,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 118,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 4,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 9,
+        "tool_calls": 18,
+        "tool_names": {
+          "bash": 17,
+          "todo_write": 1
+        },
+        "tool_results": 18,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:127",
+      "opaque": "val-01",
+      "prefix_digest": "7c84345a6a5fc6c0426733c0c88d476902180a082311d5a63bb85c3e59a39dd4",
+      "seq": 127,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 129,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 5,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 10,
+        "tool_calls": 20,
+        "tool_names": {
+          "bash": 19,
+          "todo_write": 1
+        },
+        "tool_results": 20,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:196",
+      "opaque": "val-01",
+      "prefix_digest": "d95780ede950005f9fb53d823d46223c96c9823ec01f67875f979b2d8e2a0884",
+      "seq": 196,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 198,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 9,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 17,
+        "tool_calls": 32,
+        "tool_names": {
+          "bash": 31,
+          "todo_write": 1
+        },
+        "tool_results": 32,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:207",
+      "opaque": "val-01",
+      "prefix_digest": "74da82dff54cf28db590768c2eafe1a811160f3b670c76704a14dd52547a26de",
+      "seq": 207,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 209,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 10,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 18,
+        "tool_calls": 34,
+        "tool_names": {
+          "bash": 33,
+          "todo_write": 1
+        },
+        "tool_results": 34,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:229",
+      "opaque": "val-01",
+      "prefix_digest": "014f66e5ccf3f5dce1eb063dade7a0a89cd678b813232cf5425c403519c46b9d",
+      "seq": 229,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 3,
+        "events": 231,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 12,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 20,
+        "tool_calls": 38,
+        "tool_names": {
+          "bash": 37,
+          "todo_write": 1
+        },
+        "tool_results": 38,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-01:255",
+      "opaque": "val-01",
+      "prefix_digest": "43653cd17aa56cd9f0adc0139db9787f74a93890e9166118507eb7d177c0d756",
+      "seq": 255,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 4,
+        "events": 257,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 12,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 23,
+        "tool_calls": 42,
+        "tool_names": {
+          "bash": 41,
+          "todo_write": 1
+        },
+        "tool_results": 42,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:21",
+      "opaque": "val-02",
+      "prefix_digest": "7a2d15ea95a8d9044b7258000c75a7d5f8f65d25bb2e0e635b3086c37285c7ff",
+      "seq": 21,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 1,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 23,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 1,
+        "signal_exits": 0,
+        "steps": 1,
+        "tool_calls": 1,
+        "tool_names": {
+          "bash": 1
+        },
+        "tool_results": 1,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:55",
+      "opaque": "val-02",
+      "prefix_digest": "de9873b7c546806543876dc4c135d7d49ff98c0a0eae9d0df478100cb79371df",
+      "seq": 55,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 57,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 3,
+        "tool_calls": 8,
+        "tool_names": {
+          "bash": 8
+        },
+        "tool_results": 8,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:74",
+      "opaque": "val-02",
+      "prefix_digest": "c7aaad0e701ca64552872380fcef34ec15bff24f6991af72ce37ac3da542342c",
+      "seq": 74,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 76,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 4,
+        "tool_calls": 12,
+        "tool_names": {
+          "bash": 12
+        },
+        "tool_results": 12,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:85",
+      "opaque": "val-02",
+      "prefix_digest": "4667c169311046eb5e2dc5ecff08a7aacf5767b7d15c41c7bad8f9319d83b475",
+      "seq": 85,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 87,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 5,
+        "tool_calls": 14,
+        "tool_names": {
+          "bash": 14
+        },
+        "tool_results": 14,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:205",
+      "opaque": "val-02",
+      "prefix_digest": "2bd1503888b961b0f14338a46e6bb7f2057af0e5f2c4ddf575f7438e71299cfa",
+      "seq": 205,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 207,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 13,
+        "tool_calls": 38,
+        "tool_names": {
+          "bash": 38
+        },
+        "tool_results": 38,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:220",
+      "opaque": "val-02",
+      "prefix_digest": "ec1a53965d37a9469a56752e13f4a76cb9e0a26e1a26e726482964514ed4ab56",
+      "seq": 220,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 222,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 1,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 14,
+        "tool_calls": 41,
+        "tool_names": {
+          "bash": 41
+        },
+        "tool_results": 41,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:257",
+      "opaque": "val-02",
+      "prefix_digest": "091f565be31b1473563c16f5e743ad130cfce306072aa7ebd2cfb66559bf5b32",
+      "seq": 257,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 259,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 17,
+        "tool_calls": 48,
+        "tool_names": {
+          "bash": 48
+        },
+        "tool_results": 48,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:261",
+      "opaque": "val-02",
+      "prefix_digest": "c99761ad9bc42d212e3e4f1f9f71c5aeb32d82b94fa75c5aae620329a32a3d93",
+      "seq": 261,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 263,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 17,
+        "tool_calls": 49,
+        "tool_names": {
+          "bash": 49
+        },
+        "tool_results": 49,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-02:444",
+      "opaque": "val-02",
+      "prefix_digest": "c3762ed323c97658ddfd00d80c13df000280bca350e8cc3b27850318aad0ad67",
+      "seq": 444,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 5,
+        "distinct_images": 0,
+        "edits": 1,
+        "events": 446,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 5,
+        "signal_exits": 0,
+        "steps": 35,
+        "tool_calls": 75,
+        "tool_names": {
+          "bash": 75
+        },
+        "tool_results": 75,
+        "turn_end_reason": "none",
+        "turns": 2
+      }
+    },
+    {
+      "id": "val-02:551",
+      "opaque": "val-02",
+      "prefix_digest": "308b2d319a7d0554a9d5da4bbb6ddaad6bd56744053435f013fdd90fa8eb4922",
+      "seq": 551,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "summary": {
+        "checks": 9,
+        "distinct_images": 0,
+        "edits": 2,
+        "events": 553,
+        "failures": 0,
+        "images": 0,
+        "last_event": "turn/end",
+        "nonzero_exits": 2,
+        "passing_checks": 9,
+        "signal_exits": 0,
+        "steps": 43,
+        "tool_calls": 85,
+        "tool_names": {
+          "bash": 85
+        },
+        "tool_results": 105,
+        "turn_end_reason": "completed",
+        "turns": 2
+      }
+    },
+    {
+      "id": "val-03:40",
+      "opaque": "val-03",
+      "prefix_digest": "a697e196002faeec526a4236572d83d1d867ba813053f2831008422ca92811f9",
+      "seq": 40,
+      "session": "81717aa6-6225-4c62-aa68-d997e9330280",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 42,
+        "failures": 0,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 2,
+        "tool_calls": 3,
+        "tool_names": {
+          "bash": 2,
+          "read": 1
+        },
+        "tool_results": 3,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-03:133",
+      "opaque": "val-03",
+      "prefix_digest": "440a6f2015fe9cbda81c294b985c3bf170044973592a78e09e1e0c0263460c33",
+      "seq": 133,
+      "session": "81717aa6-6225-4c62-aa68-d997e9330280",
+      "summary": {
+        "checks": 1,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 135,
+        "failures": 2,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 0,
+        "passing_checks": 1,
+        "signal_exits": 0,
+        "steps": 13,
+        "tool_calls": 22,
+        "tool_names": {
+          "bash": 15,
+          "edit": 3,
+          "grep": 1,
+          "read": 1,
+          "write": 2
+        },
+        "tool_results": 22,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:154",
+      "opaque": "val-04",
+      "prefix_digest": "8613dbde0d514baae39ba57403bdc63ed16df8d5e54ffc6e41e596944ed95e25",
+      "seq": 154,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 156,
+        "failures": 1,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 14,
+        "tool_calls": 26,
+        "tool_names": {
+          "bash": 23,
+          "read": 2,
+          "skill": 1
+        },
+        "tool_results": 26,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:510",
+      "opaque": "val-04",
+      "prefix_digest": "8a3b208652ae64feed187a08456206f56c498212cacb80d3a090d214f08d6dad",
+      "seq": 510,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 512,
+        "failures": 1,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 45,
+        "tool_calls": 82,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 77,
+          "read": 3,
+          "skill": 1
+        },
+        "tool_results": 82,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:531",
+      "opaque": "val-04",
+      "prefix_digest": "d54bc464b2e00a02f1ab958b010166ab3fbc78a3af28e0a515637c4707367d60",
+      "seq": 531,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 0,
+        "distinct_images": 0,
+        "edits": 0,
+        "events": 533,
+        "failures": 1,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 2,
+        "passing_checks": 0,
+        "signal_exits": 0,
+        "steps": 48,
+        "tool_calls": 85,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 80,
+          "read": 3,
+          "skill": 1
+        },
+        "tool_results": 85,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:618",
+      "opaque": "val-04",
+      "prefix_digest": "dca006f68b5fbc8f130a0b9d76fc8c98e48bb61e41fc9e838755eb8cde577de8",
+      "seq": 618,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 620,
+        "failures": 3,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 3,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 59,
+        "tool_calls": 98,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 87,
+          "edit": 5,
+          "read": 4,
+          "skill": 1
+        },
+        "tool_results": 98,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:639",
+      "opaque": "val-04",
+      "prefix_digest": "27beee0e8a71438375f93a85d11d3946a79fee52f98e50985082de4075d466ac",
+      "seq": 639,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 2,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 641,
+        "failures": 3,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 3,
+        "passing_checks": 2,
+        "signal_exits": 0,
+        "steps": 62,
+        "tool_calls": 101,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 90,
+          "edit": 5,
+          "read": 4,
+          "skill": 1
+        },
+        "tool_results": 101,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:701",
+      "opaque": "val-04",
+      "prefix_digest": "14b389ef117122996e328ff9f8ba597cdc3525d72f6133f6af0521575db15b68",
+      "seq": 701,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 5,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 703,
+        "failures": 3,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 3,
+        "passing_checks": 5,
+        "signal_exits": 0,
+        "steps": 70,
+        "tool_calls": 110,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 99,
+          "edit": 5,
+          "read": 4,
+          "skill": 1
+        },
+        "tool_results": 110,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:847",
+      "opaque": "val-04",
+      "prefix_digest": "8fa650fd0c4180fe2c45ab52ed31fc6fadf9faa478d5a6f37fad8271f6b8d890",
+      "seq": 847,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 8,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 849,
+        "failures": 3,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 3,
+        "passing_checks": 8,
+        "signal_exits": 0,
+        "steps": 90,
+        "tool_calls": 132,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 119,
+          "edit": 5,
+          "job_output": 2,
+          "read": 4,
+          "skill": 1
+        },
+        "tool_results": 132,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:853",
+      "opaque": "val-04",
+      "prefix_digest": "1ebafd73b395ec0438c5b4bba90e96d05d409cc50801a7fcafe1da61698739f1",
+      "seq": 853,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 8,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 855,
+        "failures": 3,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 3,
+        "passing_checks": 8,
+        "signal_exits": 0,
+        "steps": 91,
+        "tool_calls": 133,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 119,
+          "edit": 5,
+          "job_output": 3,
+          "read": 4,
+          "skill": 1
+        },
+        "tool_results": 133,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:945",
+      "opaque": "val-04",
+      "prefix_digest": "4eda95dc051b691fd277e0b134dabae66c0b89027b7e82e47f574eb9231516a7",
+      "seq": 945,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 8,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 947,
+        "failures": 3,
+        "images": 0,
+        "last_event": "tool/result",
+        "nonzero_exits": 3,
+        "passing_checks": 9,
+        "signal_exits": 0,
+        "steps": 103,
+        "tool_calls": 145,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 128,
+          "edit": 5,
+          "job_output": 5,
+          "read": 5,
+          "skill": 1
+        },
+        "tool_results": 151,
+        "turn_end_reason": "none",
+        "turns": 1
+      }
+    },
+    {
+      "id": "val-04:1012",
+      "opaque": "val-04",
+      "prefix_digest": "8f06faf6559cf0087de0e26a9c64e658122cdc5b8df768890bddaa5b73718460",
+      "seq": 1012,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "summary": {
+        "checks": 9,
+        "distinct_images": 0,
+        "edits": 5,
+        "events": 1014,
+        "failures": 3,
+        "images": 0,
+        "last_event": "turn/end",
+        "nonzero_exits": 3,
+        "passing_checks": 10,
+        "signal_exits": 0,
+        "steps": 112,
+        "tool_calls": 154,
+        "tool_names": {
+          "ask_user_question": 1,
+          "bash": 137,
+          "edit": 5,
+          "job_output": 5,
+          "read": 5,
+          "skill": 1
+        },
+        "tool_results": 161,
+        "turn_end_reason": "completed",
+        "turns": 1
+      }
+    }
+  ],
+  "digest": "43dd0b26ca33559ca5e85d07b1dbf91c14e0adc29df4f9964e556b18ee17726e",
+  "schema": "detector-coverage-sample/1",
+  "seed": 20261214,
+  "source_manifest_digest": "7ff47a2aa7f5f215b04d4874e9602a008c7ac1bdd0b36b4598c8995b18a6c552",
+  "split": "validation"
+}

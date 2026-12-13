@@ -422,6 +422,146 @@ pub async fn ask_consult(
     }
 }
 
+/// One approval-assess request (design C3): the bridge's sanitized payload.
+/// The worker's justification text is deliberately absent — the judge sees
+/// the tool, the operation class, the resolved targets, the scope roots,
+/// and the pinned user goal the proxy already holds.
+pub struct ApprovalAssess<'a> {
+    pub tool: &'a str,
+    pub operation_class: &'a str,
+    pub targets: &'a [String],
+    pub scope_roots: &'a [String],
+    pub pinned_goal: &'a str,
+}
+
+/// `/jev/approval-assess` backend: one strict typed binary question on the
+/// existing Decisions transport, under the existing single deadline. The
+/// answer is (matched, provider reason). A provider reason is returned ONLY
+/// when the provider sends one; nothing is invented. Any transport or
+/// parse failure is a short `Err` and the route answers 503.
+pub async fn ask_approval_assess(
+    egress: &Egress,
+    settings: &Settings,
+    assess: &ApprovalAssess<'_>,
+) -> Result<(bool, Option<String>), String> {
+    let state = json!({
+        "kind": "approval-assess",
+        "pinned_goal": clip(&redact(assess.pinned_goal), 2000),
+        "tool": clip(assess.tool, 128),
+        "operation_class": assess.operation_class,
+        "targets": assess
+            .targets
+            .iter()
+            .map(|target| clip(&redact(target), 1024))
+            .take(16)
+            .collect::<Vec<_>>(),
+        "scope_roots": assess
+            .scope_roots
+            .iter()
+            .map(|root| clip(&redact(root), 1024))
+            .take(8)
+            .collect::<Vec<_>>(),
+    });
+    let payload = json!({
+        "model": settings.model,
+        "state": state,
+        "questions": {
+            "match": {
+                "type": "choice",
+                "instructions": "Answer strictly with the key true or false. Should the escalated operation be granted the per-directory writable-root path?",
+                "criteria": {
+                    "true": "Every resolved target path is inside a configured scope root, and the operation is plainly required by the pinned user goal, so confining the grant to the scope roots is safe.",
+                    "false": "A target escapes the configured scope roots, or granting the operation is not clearly required or safe for the pinned user goal."
+                }
+            }
+        }
+    });
+    let request = egress
+        .client()
+        .post(&settings.decisions_url)
+        .bearer_auth(&settings.decisions_key)
+        .json(&payload);
+    let result = tokio::time::timeout(settings.judge_timeout, async {
+        let response = request.send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        Ok::<(reqwest::StatusCode, String), reqwest::Error>((status, text))
+    })
+    .await;
+    match result {
+        Ok(Ok((status, text))) if !status.is_success() => {
+            log_upstream_failure(
+                "approval-assess",
+                &settings.model,
+                &settings.decisions_url,
+                Some(status.as_u16()),
+                &text,
+            );
+            Err(format!("judge HTTP {status}"))
+        }
+        Ok(Ok((status, text))) => parse_approval_assess(&text).map_err(|err| {
+            log_upstream_failure(
+                "approval-assess",
+                &settings.model,
+                &settings.decisions_url,
+                Some(status.as_u16()),
+                &format!("parse error: {err}; body: {text}"),
+            );
+            err
+        }),
+        Ok(Err(err)) => {
+            log_upstream_failure(
+                "approval-assess",
+                &settings.model,
+                &settings.decisions_url,
+                None,
+                &err.to_string(),
+            );
+            Err(clip(&err.to_string(), 160))
+        }
+        Err(_) => {
+            log_upstream_failure(
+                "approval-assess",
+                &settings.model,
+                &settings.decisions_url,
+                None,
+                "timeout",
+            );
+            Err("timeout".to_string())
+        }
+    }
+}
+
+/// Strict typed binary contract: the answer must be the choice `true` or
+/// `false` under `answers.match`; anything else is an error, never a
+/// default. The reason is kept only when the provider returned one.
+fn parse_approval_assess(body: &str) -> Result<(bool, Option<String>), String> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|_| "the approval-assess response was not JSON".to_string())?;
+    let answer = value
+        .pointer("/answers/match")
+        .ok_or_else(|| "the approval-assess response carries no answer".to_string())?;
+    let choice = answer
+        .get("choice")
+        .and_then(|item| item.as_str())
+        .ok_or_else(|| "the approval-assess answer carries no choice".to_string())?;
+    let matched = match choice {
+        "true" => true,
+        "false" => false,
+        other => {
+            return Err(format!(
+                "the approval-assess answer must be true or false, not {other:?}"
+            ))
+        }
+    };
+    let reason = answer
+        .get("reason")
+        .and_then(|item| item.as_str())
+        .filter(|reason| !reason.is_empty())
+        .map(|reason| clip(&redact(reason), 300));
+    Ok((matched, reason))
+}
+
 fn parse_consult(body: &str, kind: &str, options: &[String]) -> Result<(Value, String), String> {
     let value: Value =
         serde_json::from_str(body).map_err(|_| "the consult response was not JSON".to_string())?;

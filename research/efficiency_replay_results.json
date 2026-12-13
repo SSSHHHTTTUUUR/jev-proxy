@@ -1,0 +1,376 @@
+{
+  "corpus": "Six isolated DSH-Jev journals from 2026-12-09 to 2026-12-10; selected windows are not held out.",
+  "wire_fixture": {
+    "sdk": "Installed pi-ai OpenCode Go catalog, DeepSeek V4.1 Flash",
+    "requests": "Synthetic input; exact body intercepted at SDK fetch, no provider call",
+    "baseline_bytes": 132590,
+    "reused_bytes": 66748,
+    "provider_usage": null
+  },
+  "historical_measurements": {
+    "168f143f-8bee-4bac-a29c-a787cd37e727": {
+      "reported_usage": {
+        "cacheReadTokens": 56230144,
+        "inputTokens": 1826370,
+        "outputTokens": 468469
+      },
+      "reported_usage_coverage": {
+        "cacheReadTokens": 491,
+        "inputTokens": 494,
+        "outputTokens": 494
+      },
+      "tool_and_output_counts": {
+        "assistant_messages": 494,
+        "bash_at_least_8kib": 9,
+        "bash_calls": 446,
+        "bash_text_bytes": 539682,
+        "edit_calls": 19,
+        "job_kill_calls": 1,
+        "job_output_calls": 7,
+        "present_calls": 1,
+        "read_calls": 12,
+        "read_image_attachment_bytes": 7404555,
+        "read_image_attachments": 144,
+        "read_image_calls": 146,
+        "todo_write_calls": 2,
+        "write_calls": 1
+      }
+    },
+    "72badced-adb4-4db0-90fa-6a9f5e77ab30": {
+      "reported_usage": {
+        "cacheReadTokens": 91182592,
+        "inputTokens": 2166726,
+        "outputTokens": 467430
+      },
+      "reported_usage_coverage": {
+        "cacheReadTokens": 749,
+        "inputTokens": 760,
+        "outputTokens": 760
+      },
+      "tool_and_output_counts": {
+        "assistant_messages": 760,
+        "bash_at_least_8kib": 8,
+        "bash_calls": 587,
+        "bash_text_bytes": 783038,
+        "create_goal_calls": 1,
+        "edit_calls": 17,
+        "get_goal_calls": 2,
+        "glob_calls": 2,
+        "job_kill_calls": 2,
+        "job_list_calls": 1,
+        "job_output_calls": 1,
+        "present_calls": 2,
+        "read_calls": 12,
+        "read_image_attachment_bytes": 8753383,
+        "read_image_attachments": 153,
+        "read_image_calls": 153,
+        "todo_write_calls": 1,
+        "update_goal_calls": 1,
+        "write_calls": 18
+      }
+    },
+    "7e4a5ace-b036-4840-b0ed-3ec229d8d96d": {
+      "reported_usage": {
+        "cacheReadTokens": 55819904,
+        "inputTokens": 1297697,
+        "outputTokens": 384274
+      },
+      "reported_usage_coverage": {
+        "cacheReadTokens": 487,
+        "inputTokens": 488,
+        "outputTokens": 488
+      },
+      "tool_and_output_counts": {
+        "ask_user_question_calls": 1,
+        "assistant_messages": 489,
+        "bash_at_least_8kib": 4,
+        "bash_calls": 381,
+        "bash_text_bytes": 450765,
+        "create_goal_calls": 1,
+        "get_goal_calls": 2,
+        "glob_calls": 1,
+        "present_calls": 1,
+        "read_calls": 12,
+        "read_image_attachment_bytes": 22064500,
+        "read_image_attachments": 95,
+        "read_image_calls": 95,
+        "update_goal_calls": 1,
+        "web_fetch_calls": 3,
+        "write_calls": 4
+      }
+    },
+    "8945653b-8b77-4a5e-aa97-b608ad558d31": {
+      "reported_usage": {
+        "cacheReadTokens": 10114944,
+        "inputTokens": 480684,
+        "outputTokens": 132098
+      },
+      "reported_usage_coverage": {
+        "cacheReadTokens": 95,
+        "inputTokens": 96,
+        "outputTokens": 96
+      },
+      "tool_and_output_counts": {
+        "assistant_messages": 96,
+        "bash_at_least_8kib": 9,
+        "bash_calls": 85,
+        "bash_text_bytes": 303405,
+        "identical_large_bash_results": 1,
+        "read_image_attachment_bytes": 3101481,
+        "read_image_attachments": 28,
+        "read_image_calls": 28
+      }
+    },
+    "9db39d1a-013d-45bb-a96f-96f4f5659393": {
+      "reported_usage": {
+        "cacheReadTokens": 161001344,
+        "inputTokens": 4068873,
+        "outputTokens": 602164
+      },
+      "reported_usage_coverage": {
+        "cacheReadTokens": 1306,
+        "inputTokens": 1321,
+        "outputTokens": 1321
+      },
+      "tool_and_output_counts": {
+        "assistant_messages": 1321,
+        "bash_at_least_8kib": 11,
+        "bash_calls": 973,
+        "bash_text_bytes": 708389,
+        "job_kill_calls": 1,
+        "job_output_calls": 8,
+        "list_agents_calls": 1,
+        "present_calls": 3,
+        "read_calls": 6,
+        "read_image_attachment_bytes": 17596730,
+        "read_image_attachments": 333,
+        "read_image_calls": 334,
+        "subagent_calls": 1,
+        "todo_write_calls": 1,
+        "write_calls": 4
+      }
+    },
+    "f6e5268b-3c5e-4b7b-ace8-a13a9e258da7": {
+      "reported_usage": {
+        "cacheReadTokens": 56558080,
+        "inputTokens": 1567253,
+        "outputTokens": 221080
+      },
+      "reported_usage_coverage": {
+        "cacheReadTokens": 494,
+        "inputTokens": 496,
+        "outputTokens": 496
+      },
+      "tool_and_output_counts": {
+        "assistant_messages": 496,
+        "bash_at_least_8kib": 5,
+        "bash_calls": 355,
+        "bash_text_bytes": 247685,
+        "job_kill_calls": 2,
+        "job_output_calls": 7,
+        "present_calls": 1,
+        "read_calls": 1,
+        "read_image_attachment_bytes": 7767243,
+        "read_image_attachments": 142,
+        "read_image_calls": 142,
+        "write_calls": 1
+      }
+    }
+  },
+  "historical_windows": [
+    {
+      "session": "f6e5268b",
+      "start": 2615,
+      "end": 2643,
+      "label": "no_progress",
+      "repeated_images": 2,
+      "equal_images": 2,
+      "revised_reasoning_with_changed_result": 0,
+      "failures": 0,
+      "process_outcomes": {}
+    },
+    {
+      "session": "7e4a5ace",
+      "start": 346,
+      "end": 454,
+      "label": "productive_debugging",
+      "repeated_images": 2,
+      "equal_images": 0,
+      "revised_reasoning_with_changed_result": 15,
+      "failures": 0,
+      "process_outcomes": {}
+    },
+    {
+      "session": "7e4a5ace",
+      "start": 1291,
+      "end": 1404,
+      "label": "productive_debugging",
+      "repeated_images": 0,
+      "equal_images": 0,
+      "revised_reasoning_with_changed_result": 14,
+      "failures": 2,
+      "process_outcomes": {
+        "nonzero_exit": 2
+      }
+    },
+    {
+      "session": "72badced",
+      "start": 1,
+      "end": null,
+      "label": "productive_debugging",
+      "repeated_images": 17,
+      "equal_images": 10,
+      "revised_reasoning_with_changed_result": 602,
+      "failures": 10,
+      "process_outcomes": {
+        "nonzero_exit": 9,
+        "requested_kill": 2,
+        "termination_unattributed": 96
+      }
+    },
+    {
+      "session": "72badced",
+      "start": 5134,
+      "end": 5152,
+      "label": "productive_debugging",
+      "repeated_images": 0,
+      "equal_images": 0,
+      "revised_reasoning_with_changed_result": 2,
+      "failures": 0,
+      "process_outcomes": {
+        "termination_unattributed": 2
+      }
+    },
+    {
+      "session": "9db39d1a",
+      "start": 3094,
+      "end": 3119,
+      "label": "no_progress",
+      "repeated_images": 2,
+      "equal_images": 2,
+      "revised_reasoning_with_changed_result": 0,
+      "failures": 0,
+      "process_outcomes": {}
+    },
+    {
+      "session": "9db39d1a",
+      "start": 8810,
+      "end": 8828,
+      "label": "inconclusive",
+      "repeated_images": 0,
+      "equal_images": 0,
+      "revised_reasoning_with_changed_result": 0,
+      "failures": 0,
+      "process_outcomes": {}
+    }
+  ],
+  "selective_decisions_api": {
+    "model": "typesafe/jev-1.14",
+    "scored_episodes": 8,
+    "consults": 5,
+    "controlled_input": "Curated causal summaries, with repeat flags independently derived from journals",
+    "episodes": [
+      {
+        "location": "f6e5268b:2643",
+        "label": true,
+        "deterministic": true,
+        "judgment": "advise",
+        "selective": true
+      },
+      {
+        "location": "7e4a5ace:454",
+        "label": false,
+        "deterministic": true,
+        "judgment": "continue",
+        "selective": false
+      },
+      {
+        "location": "7e4a5ace:488",
+        "label": null,
+        "deterministic": true,
+        "judgment": "continue",
+        "selective": false
+      },
+      {
+        "location": "7e4a5ace:1389",
+        "label": false,
+        "deterministic": false,
+        "judgment": null,
+        "selective": false
+      },
+      {
+        "location": "72badced:3941",
+        "label": false,
+        "deterministic": true,
+        "judgment": "continue",
+        "selective": false
+      },
+      {
+        "location": "9db39d1a:3119",
+        "label": true,
+        "deterministic": true,
+        "judgment": "advise",
+        "selective": true
+      },
+      {
+        "location": "72badced:2308",
+        "label": false,
+        "deterministic": false,
+        "judgment": null,
+        "selective": false
+      },
+      {
+        "location": "72badced:5137",
+        "label": true,
+        "deterministic": true,
+        "judgment": null,
+        "selective": true
+      },
+      {
+        "location": "f6e5268b:3093",
+        "label": false,
+        "deterministic": false,
+        "judgment": null,
+        "selective": false
+      }
+    ],
+    "deterministic": {
+      "tp": 3,
+      "fp": 2,
+      "fn": 0,
+      "tn": 3
+    },
+    "selective": {
+      "tp": 3,
+      "fp": 0,
+      "fn": 0,
+      "tn": 5
+    }
+  },
+  "artifact_check": {
+    "source_pointer": "/material/relations/0/items",
+    "items": 17,
+    "expected_max_mm": "12.0",
+    "historical_claim_mm": "1.2",
+    "historical_claim_passed": false,
+    "present_docx_claim_passed": true
+  },
+  "implementation_workers": {
+    "backend": "dsh-jev headless",
+    "dsh_version": "0.2.2-rc.5",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "observation": {
+      "session_id": "3697e647-ecf5-4dcc-807a-f2c10925cc49",
+      "exit_code": 124,
+      "accepted": "partial draft narrowed during independent acceptance"
+    },
+    "progress": {
+      "session_id": "629d9946-9955-4f67-909c-a8a8013d09b6",
+      "exit_code": 0
+    },
+    "verification": {
+      "session_id": "9b71dc85-f850-406d-aca4-8c42e33f9a5e",
+      "exit_code": 0
+    }
+  }
+}

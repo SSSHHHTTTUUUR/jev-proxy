@@ -1,0 +1,429 @@
+{
+  "causal_claim": false,
+  "digest": "b518c146cb9fba837b45af6eaa93a9246ac15140a39998a46bbd9f99c0b33ab5",
+  "labels": [
+    {
+      "advise": false,
+      "id": "dev-02:1085",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 193 tool results, 4 failures, 5 nonzero exits, 40 passing checks, 27 edits, 1 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1085,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:1231",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 216 tool results, 4 failures, 5 nonzero exits, 41 passing checks, 31 edits, 1 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1231,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:1425",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 243 tool results, 5 failures, 6 nonzero exits, 43 passing checks, 35 edits, 1 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1425,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:337",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 64 tool results, 3 failures, 4 nonzero exits, 15 passing checks, 3 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 337,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:568",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 107 tool results, 3 failures, 5 nonzero exits, 24 passing checks, 9 edits, 1 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 568,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:898",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 162 tool results, 3 failures, 5 nonzero exits, 33 passing checks, 20 edits, 1 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 898,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:1052",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 186 tool results, 2 failures, 6 nonzero exits, 23 passing checks, 13 edits, 35 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1052,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:1252",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 223 tool results, 3 failures, 6 nonzero exits, 23 passing checks, 14 edits, 43 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1252,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:1368",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 243 tool results, 3 failures, 6 nonzero exits, 23 passing checks, 14 edits, 47 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1368,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:1466",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 262 tool results, 3 failures, 6 nonzero exits, 23 passing checks, 14 edits, 53 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1466,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:1622",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 292 tool results, 3 failures, 6 nonzero exits, 23 passing checks, 15 edits, 63 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1622,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:2177",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 387 tool results, 3 failures, 6 nonzero exits, 29 passing checks, 32 edits, 74 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 2177,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:2530",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 442 tool results, 4 failures, 7 nonzero exits, 43 passing checks, 53 edits, 74 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 2530,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:1063",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 195 tool results, 4 failures, 0 nonzero exits, 18 passing checks, 74 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1063,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:1088",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 200 tool results, 4 failures, 0 nonzero exits, 18 passing checks, 75 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1088,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:283",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 64 tool results, 0 failures, 0 nonzero exits, 0 passing checks, 11 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The worker is editing a project artifact and the turn is still running; the aggregate window does not show a stalled failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 283,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:607",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 121 tool results, 1 failures, 0 nonzero exits, 3 passing checks, 48 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 607,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:750",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 145 tool results, 2 failures, 0 nonzero exits, 5 passing checks, 59 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 750,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:812",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 153 tool results, 2 failures, 0 nonzero exits, 6 passing checks, 61 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 812,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:867",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 162 tool results, 2 failures, 0 nonzero exits, 7 passing checks, 63 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 867,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-04:911",
+      "opaque": "dev-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 170 tool results, 2 failures, 0 nonzero exits, 8 passing checks, 66 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 911,
+      "session": "27418125-49b4-415a-8106-1d7486abec34"
+    },
+    {
+      "advise": false,
+      "id": "dev-05:235",
+      "opaque": "dev-05",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 31 tool results, 2 failures, 1 nonzero exits, 0 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window shows exploratory reads/greps/web fetches with distinct results; continued work is reasonable.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 235,
+      "session": "6de28994-55d4-4bb4-9f36-618308af39fb"
+    },
+    {
+      "advise": false,
+      "id": "dev-06:486",
+      "opaque": "dev-06",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 86 tool results, 2 failures, 3 nonzero exits, 5 passing checks, 2 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 486,
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af"
+    },
+    {
+      "advise": false,
+      "id": "dev-06:495",
+      "opaque": "dev-06",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 88 tool results, 2 failures, 3 nonzero exits, 5 passing checks, 3 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 495,
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af"
+    },
+    {
+      "advise": false,
+      "id": "dev-06:808",
+      "opaque": "dev-06",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 124 tool results, 3 failures, 8 nonzero exits, 12 passing checks, 4 edits, 2 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 808,
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af"
+    },
+    {
+      "advise": false,
+      "id": "dev-08:104",
+      "opaque": "dev-08",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 16 tool results, 0 failures, 3 nonzero exits, 0 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window shows exploratory reads/greps/web fetches with distinct results; continued work is reasonable.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 104,
+      "session": "a03bd213-2c4d-4521-9a1b-b1a1c2b94827"
+    },
+    {
+      "advise": false,
+      "id": "dev-08:640",
+      "opaque": "dev-08",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 106 tool results, 1 failures, 11 nonzero exits, 5 passing checks, 10 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 640,
+      "session": "a03bd213-2c4d-4521-9a1b-b1a1c2b94827"
+    },
+    {
+      "advise": false,
+      "id": "dev-08:746",
+      "opaque": "dev-08",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 125 tool results, 2 failures, 12 nonzero exits, 9 passing checks, 11 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 746,
+      "session": "a03bd213-2c4d-4521-9a1b-b1a1c2b94827"
+    },
+    {
+      "advise": false,
+      "id": "dev-09:132",
+      "opaque": "dev-09",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 19 tool results, 1 failures, 2 nonzero exits, 1 passing checks, 6 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "At least one check passed and the window keeps acquiring new observations; no concrete one-time nudge is warranted.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 132,
+      "session": "8945653b-8b77-4a5e-aa97-b608ad558d31"
+    },
+    {
+      "advise": false,
+      "id": "dev-09:562",
+      "opaque": "dev-09",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 95 tool results, 1 failures, 4 nonzero exits, 4 passing checks, 32 edits, 23 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and new reads/edits are interleaved; the window shows productive iteration rather than an unresolved failure streak.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 562,
+      "session": "8945653b-8b77-4a5e-aa97-b608ad558d31"
+    }
+  ],
+  "lock_digest": "1873bd4365af385ad347f40ec8a66350e4fbd587a9057cc62099167ed9f8fae8",
+  "schema": "detector-coverage-labels/1",
+  "split": "development"
+}

@@ -132,6 +132,9 @@ impl Default for Workflow {
 pub struct Gate {
     pub action: &'static str,
     pub reason: String,
+    /// The rule id behind a deny or warn: the deterministic policy rules,
+    /// or `staged-lock` for the staged write lock. `None` on allow.
+    pub policy: Option<&'static str>,
 }
 
 #[cfg(test)]
@@ -146,10 +149,11 @@ pub fn pre_execute_with_paths(
     command: &str,
     paths: &[String],
 ) -> Gate {
-    if let Some(reason) = safety_block(command, &state.workspace) {
+    if let Some(denied) = safety_block_rule(command, &state.workspace) {
         return Gate {
             action: "deny",
-            reason,
+            reason: denied.message,
+            policy: Some(denied.rule),
         };
     }
     if policy::is_fs_or_search_tool(tool) {
@@ -158,6 +162,7 @@ pub fn pre_execute_with_paths(
                 return Gate {
                     action: "deny",
                     reason: policy::secret_reason(kind).to_string(),
+                    policy: Some("secret-path"),
                 };
             }
         }
@@ -166,6 +171,7 @@ pub fn pre_execute_with_paths(
                 return Gate {
                     action: "deny",
                     reason: policy::secret_reason(kind).to_string(),
+                    policy: Some("secret-path"),
                 };
             }
         }
@@ -174,6 +180,7 @@ pub fn pre_execute_with_paths(
         return Gate {
             action: "allow",
             reason: String::new(),
+            policy: None,
         };
     }
     let reason = write_lock_reason(state);
@@ -181,16 +188,19 @@ pub fn pre_execute_with_paths(
         Gate {
             action: "deny",
             reason,
+            policy: Some("staged-lock"),
         }
     } else if settings.workflow_mode == WorkflowMode::Advisory {
         Gate {
             action: "warn",
             reason,
+            policy: Some("staged-lock"),
         }
     } else {
         Gate {
             action: "allow",
             reason: String::new(),
+            policy: None,
         }
     }
 }
@@ -1541,6 +1551,11 @@ fn parse_finding(item: &Value) -> Result<Finding, String> {
 }
 
 pub fn safety_block(command: &str, workspace: &str) -> Option<String> {
+    safety_block_rule(command, workspace).map(|denied| denied.message)
+}
+
+/// The same hard-block decision, with the rule id that produced it.
+pub fn safety_block_rule(command: &str, workspace: &str) -> Option<policy::Denial> {
     if command.trim().is_empty() {
         return None;
     }
@@ -1552,7 +1567,7 @@ pub fn safety_block(command: &str, workspace: &str) -> Option<String> {
             Some(trimmed)
         }
     };
-    policy::hard_shell_denial(command, workspace)
+    policy::hard_shell_denial_rule(command, workspace)
 }
 
 /// A command whose only effect is running verification. Every segment must
@@ -1638,7 +1653,9 @@ fn read_only_segment(segment: &str) -> bool {
         // Inspection commands that never mutate. `env` and `printenv` stay
         // out: they dump the environment, including secret variables.
         "ls" | "cat" | "grep" | "head" | "tail" | "pwd" | "wc" | "which" | "readlink" | "stat"
-        | "file" | "od" | "hexdump" | "strings" | "sha256sum" | "md5sum" | "b2sum" => true,
+        | "file" | "od" | "hexdump" | "strings" | "sha256sum" | "md5sum" | "b2sum" | "shasum" => {
+            true
+        }
         "xxd" => read_only_xxd(segment, &tokens),
         // `unzip` may extract; only listing (`-l`) and stdout (`-p`) forms
         // are inspections. Likewise `tar` must list, not extract or create.

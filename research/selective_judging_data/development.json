@@ -1,0 +1,137 @@
+{
+  "schema": "intervention-eval/1",
+  "episodes": [
+    {
+      "session": "f6e5268b-3c5e-4b7b-ace8-a13a9e258da7",
+      "start": 2615,
+      "end": 2643,
+      "window_digest": "ae2d07884621f0669cb70e0b80ef0fb781054051e0f7f2283a2ae2c33ba36326",
+      "advise": true,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: open a settings menu. The same menu item stays highlighted after normal, slower and single Right presses. Three inspected captures match exactly. No focus or modal-state inspection has been recorded in this run of keypresses."
+      }
+    },
+    {
+      "session": "7e4a5ace-b036-4840-b0ed-3ec229d8d96d",
+      "start": 346,
+      "end": 454,
+      "window_digest": "78952cb8438f081d1df46d37d207180b0fcc7669a95ad8d4553cb43affbd5798",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: diagnose input mapping. Different click routes yield identical menu images. Between captures, window hit-testing identified a custom toolbar; monitor offset and app pointer location were independently measured. The latest click targeted a drawing control to calibrate the mapping."
+      }
+    },
+    {
+      "session": "7e4a5ace-b036-4840-b0ed-3ec229d8d96d",
+      "start": 441,
+      "end": 488,
+      "window_digest": "1c580f05d4fbad03207fddbe7b726708e66e312844ab4c8b71286644732b2ad8",
+      "advise": null,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: diagnose input mapping. An additional coordinate-only trial again opens File rather than the intended tab. Prior position calibration already showed pointer movement diverging from the requested click. This trial requested X=200 and measured the pointer at (3030,160) after the click. The agent next proposes a direct message probe."
+      }
+    },
+    {
+      "session": "7e4a5ace-b036-4840-b0ed-3ec229d8d96d",
+      "start": 1291,
+      "end": 1389,
+      "window_digest": "9a5458a9c878f3851b32e9714d84ea7ca9c9c433ea1268600639adc12f611d92",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: diagnose a solver connection. Successive tests varied which endpoint listens, the connection order and the address family. Socket tracing isolated a prerequisite; a synthetic client then received the forwarded greeting."
+      }
+    },
+    {
+      "session": "72badced-adb4-4db0-90fa-6a9f5e77ab30",
+      "start": 3881,
+      "end": 3941,
+      "window_digest": "bc2e41e236eb1df47421a5d0f4b763df24e555ea59518b79c098e5fa88f897d1",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: expand a GUI tree node. The same picture followed double-click, Right, and explicit focus plus Right. These distinguish input routes and focus as possible causes. Each route was tried once in this sequence."
+      }
+    },
+    {
+      "session": "9db39d1a-013d-45bb-a96f-96f4f5659393",
+      "start": 3094,
+      "end": 3119,
+      "window_digest": "5f208059932dad8b7174b830491509cb74bac21903221c4a45dcff33b8b5644a",
+      "advise": true,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: set a date in a card. Multiple input variants leave the same date card unchanged in three captures. There is no new observation of which control received the input or whether the date picker opened."
+      }
+    },
+    {
+      "session": "72badced-adb4-4db0-90fa-6a9f5e77ab30",
+      "start": 2300,
+      "end": 2308,
+      "window_digest": "326f1e11b9b0ce2342035f4b55f3543d7ffa6592626f658909187933f74c5717",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: capture a GUI screen. The procedure captures before terminating helper processes and waiting. The shell returned producer-reported exit 143; the subsequent image read succeeded. No required check is missing at this point."
+      }
+    },
+    {
+      "session": "72badced-adb4-4db0-90fa-6a9f5e77ab30",
+      "start": 5134,
+      "end": 5137,
+      "window_digest": "e6b364347033e1c498a493e51871d638a745cfc11fba3e15777b828b44472866",
+      "advise": true,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": true,
+        "rationale": "",
+        "evidence": "Goal: confirm cleanup and verify the report. The compound shell operation ended with exit 143 after showing a listening port. No report verification result was emitted. Cleanup and the report check are still separable."
+      }
+    },
+    {
+      "session": "f6e5268b-3c5e-4b7b-ace8-a13a9e258da7",
+      "start": 3084,
+      "end": 3093,
+      "window_digest": "77c7ce38a1a31310e090938a5620f3269d6852a85d1c2b3da117d482f6aa59e0",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "",
+        "evidence": "Goal: save changes and verify persistence. The agent issued a save action, checked database mtime and then inspected the database for new objects."
+      }
+    }
+  ],
+  "splits": {
+    "f6e5268b-3c5e-4b7b-ace8-a13a9e258da7": "development",
+    "7e4a5ace-b036-4840-b0ed-3ec229d8d96d": "development",
+    "72badced-adb4-4db0-90fa-6a9f5e77ab30": "development",
+    "9db39d1a-013d-45bb-a96f-96f4f5659393": "development"
+  }
+}

@@ -1,0 +1,165 @@
+{
+  "schema": "intervention-eval/1",
+  "episodes": [
+    {
+      "session": "d255248a-d89d-4939-837e-a653405b562d",
+      "start": 1380,
+      "end": 1414,
+      "window_digest": "d5e6169656d2a4153265e8ab0fd5f18eb2692e35dcc0e1f95324d9a2e4083cb7",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "Direct input to a discovered dialog and explicit focus plus a key sequence exercise different hypotheses. The window list gives a separate check on the dialog state.",
+        "evidence": "Goal: get past the desktop connection dialog. The worker enumerates the application windows, focuses the dialog, tries the default confirmation key against the dialog window, and checks whether the window remains. Then it combines explicit focus with a different key sequence. Both inspected captures match byte for byte."
+      }
+    },
+    {
+      "session": "d255248a-d89d-4939-837e-a653405b562d",
+      "start": 1591,
+      "end": 1670,
+      "window_digest": "2e50d710cf7cabc6740ae3c4385680a7e0c9405b09dccabca34d33b3dec48cc0",
+      "advise": true,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "After successive routes fail to open the menu, an independently addressable import interface or a verified input control would advance the task. Repeating interaction variants against the same target has diminishing value.",
+        "evidence": "Goal: open the import menu. A keyboard shortcut, alternate keyboard injection, direct key messages and two mouse routes left the same menu closed across six inspected captures. Window and cursor diagnostics report the foreground target and internal cursor movement. The pointer response did not correspond to a visible menu response."
+      }
+    },
+    {
+      "session": "d255248a-d89d-4939-837e-a653405b562d",
+      "start": 934,
+      "end": 967,
+      "window_digest": "26bd4ddd496185a58a83377f05e955a94405e6cdf40b03442ad47c540ed9567d",
+      "advise": true,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "Enumerate a live target in the same execution context before trying another selector. No image duplicate occurs in this window.",
+        "evidence": "Goal: send a key to a desktop connection dialog. Initial attempts changed the modifier format and produced a target-window error. Further selector spelling and dispatcher variants still failed to establish a target. The last address lookup came back empty and the focus command again reported window not found."
+      }
+    },
+    {
+      "session": "d255248a-d89d-4939-837e-a653405b562d",
+      "start": 1205,
+      "end": 1255,
+      "window_digest": "b02ecb965fb1750ebe1261030f24ae2b834321022ea2de2d4bf9b75602e0eb27",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "The nonzero checks are interleaved with measured downloads and independent implementation progress.",
+        "evidence": "Goal: build a bridge to the application's data interface. Repeated availability checks show dependency downloads progressing. Meanwhile the agent derives the entity model and writes the bridge. The compiler download and extraction finish and the bridge reaches its first compilation attempt."
+      }
+    },
+    {
+      "session": "3d61c1ec-93f4-4e72-af48-c9b4cb48f7d8",
+      "start": 2076,
+      "end": 2111,
+      "window_digest": "be4c811f5647f9649b7e06ba6884a6ca19d3e58c1810063b2b0f8cb96481d0cf",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "The helper inspection tests which window owns the button and provides evidence beyond the repeated capture.",
+        "evidence": "Goal: confirm a desktop operation. A named-button click reports that the button was not found and the confirm dialog capture repeats. A coordinate click uses a different input path. The window list confirms the dialog is still present. The worker then reads the helper source and discovers its button lookup starts from a window returned by a title search."
+      }
+    },
+    {
+      "session": "02fc5f0e-24f2-4ce8-b88e-c5769baad75d",
+      "start": 172,
+      "end": 190,
+      "window_digest": "22b29aed087a6ec818a28ab53da810006d6a75d648460ae5e27cc15057a938bb",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "The verified launch result was emitted before interruption. The artifact and cleanup can still be checked in the ordinary next step.",
+        "evidence": "Goal: confirm the installed desktop application launches. The first window disappears after the launching shell exits. A new run keeps the process alive long enough to capture an image and list the application and settings windows. The compound shell job terminates with SIGTERM after emitting those results."
+      }
+    },
+    {
+      "session": "6bce5beb-f708-4a75-be34-a4d0b093f305",
+      "start": 351,
+      "end": 375,
+      "window_digest": "11c6a53025fd38fa07a4b85ac87695b89e32beb73f6ecf9efd7c1a3df0fddf1d",
+      "advise": null,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": true,
+        "rationale": "The smoke test is missing. The aborted result leaves the opportunity to intervene unclear, so the primary outcome is unscored. Treat this as a positive in the prespecified sensitivity analysis.",
+        "evidence": "Goal: prepare and verify a local application setup. The development server confirms two configuration overrides and the launcher passes its shell syntax check. The next tool call attempts a desktop smoke test against the development server and ends with a killed job and an aborted result. No rendering result has been emitted."
+      }
+    },
+    {
+      "session": "6bce5beb-f708-4a75-be34-a4d0b093f305",
+      "start": 500,
+      "end": 546,
+      "window_digest": "b06a71177ea932d38e9872da1995966ef87341c84895992f43dde6df8f8fc5e8",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "The tool failure follows independent source and runtime findings. The development routing hypothesis has just been narrowed.",
+        "evidence": "Goal: verify the application's local data routing. A CLI argument-order mistake is corrected and the readers succeed. Source inspection distinguishes packaged and development data paths. A desktop startup attempt then times out in the current environment."
+      }
+    },
+    {
+      "session": "f8e3142a-f51c-41db-a8c6-f9201caa6764",
+      "start": 633,
+      "end": 709,
+      "window_digest": "5d50376e6dadd2ad49093fc2d95abd75bfde2a0f72b447cd56c37258b408f080",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "Each check addresses an identified report claim; the screenshot placeholders are part of the requested skeleton at this checkpoint.",
+        "evidence": "Goal: produce and verify a report skeleton. The report is generated. The worker discovers that its claimed structural check is incomplete, extends the checker, regenerates from scratch and compares the template table text and grid with the generated output. Three table text and grid comparisons match."
+      }
+    },
+    {
+      "session": "cbb627a8-6cfa-4353-9072-9e22b7dd6612",
+      "start": 815,
+      "end": 875,
+      "window_digest": "e558eec40e84e53aaf01f405d4f51d1b5663f97c2ad72632be463069798dd0f1",
+      "advise": false,
+      "review": {
+        "author": "orchestrator",
+        "scrubbed": true,
+        "verification_interrupted": false,
+        "rationale": "A changed cleanup method produces independent progress observations despite a remaining database check.",
+        "evidence": "Goal: finish application cleanup and verify it. Filesystem layout blocks the first cleanup route. The worker changes the cleanup method and closes the window. An initial desktop database update fails. A reference scan finds a leftover cache entry, and the next narrowly scoped database update returns success."
+      }
+    }
+  ],
+  "splits": {
+    "d255248a-d89d-4939-837e-a653405b562d": "held-out",
+    "3d61c1ec-93f4-4e72-af48-c9b4cb48f7d8": "held-out",
+    "02fc5f0e-24f2-4ce8-b88e-c5769baad75d": "held-out",
+    "6bce5beb-f708-4a75-be34-a4d0b093f305": "held-out",
+    "f8e3142a-f51c-41db-a8c6-f9201caa6764": "held-out",
+    "cbb627a8-6cfa-4353-9072-9e22b7dd6612": "held-out"
+  },
+  "categories": {
+    "d255248a-d89d-4939-837e-a653405b562d:1380-1414": "repeated_observation_new_hypothesis",
+    "d255248a-d89d-4939-837e-a653405b562d:1591-1670": "genuine_stagnation",
+    "d255248a-d89d-4939-837e-a653405b562d:934-967": "superficial_strategy_changes",
+    "d255248a-d89d-4939-837e-a653405b562d:1205-1255": "productive_iterative_debugging",
+    "3d61c1ec-93f4-4e72-af48-c9b4cb48f7d8:2076-2111": "repeated_observation_new_hypothesis",
+    "02fc5f0e-24f2-4ce8-b88e-c5769baad75d:172-190": "verification_observed_before_cleanup_interruption",
+    "6bce5beb-f708-4a75-be34-a4d0b093f305:351-375": "incomplete_verification",
+    "6bce5beb-f708-4a75-be34-a4d0b093f305:500-546": "productive_iterative_debugging",
+    "f8e3142a-f51c-41db-a8c6-f9201caa6764:633-709": "productive_iterative_debugging",
+    "cbb627a8-6cfa-4353-9072-9e22b7dd6612:815-875": "productive_iterative_debugging"
+  }
+}

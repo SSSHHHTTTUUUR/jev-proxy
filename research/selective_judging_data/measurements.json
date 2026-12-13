@@ -1,0 +1,174 @@
+{
+  "development": {
+    "deterministic": {
+      "denominators": {
+        "episodes": 9,
+        "labeled": 8,
+        "negative_labels": 5,
+        "positive_labels": 3,
+        "predicted_negative": 3,
+        "predicted_positive": 5,
+        "unlabeled": 1
+      },
+      "false_interventions": 2,
+      "fn": 0,
+      "fp": 2,
+      "misses": 0,
+      "precision": 0.6,
+      "recall": 1.0,
+      "tn": 3,
+      "tp": 3
+    },
+    "selective": {
+      "denominators": {
+        "episodes": 9,
+        "labeled": 8,
+        "negative_labels": 5,
+        "positive_labels": 3,
+        "predicted_negative": 5,
+        "predicted_positive": 3,
+        "unlabeled": 1
+      },
+      "false_interventions": 0,
+      "fn": 0,
+      "fp": 0,
+      "misses": 0,
+      "precision": 1.0,
+      "recall": 1.0,
+      "tn": 5,
+      "tp": 3
+    },
+    "always_silent": {
+      "denominators": {
+        "episodes": 9,
+        "labeled": 8,
+        "negative_labels": 5,
+        "positive_labels": 3,
+        "predicted_negative": 8,
+        "predicted_positive": 0,
+        "unlabeled": 1
+      },
+      "false_interventions": 0,
+      "fn": 3,
+      "fp": 0,
+      "misses": 3,
+      "precision": null,
+      "recall": 0.0,
+      "tn": 5,
+      "tp": 0
+    },
+    "judge_calls": {
+      "answered": 5,
+      "attempted": 5,
+      "attempted_per_checkpoint": 0.5555555555555556,
+      "candidates": 5,
+      "checkpoints": 9
+    },
+    "latency_ms": {
+      "count": 5,
+      "max": 957.789,
+      "mean": 452.703,
+      "total": 2263.513
+    },
+    "usage": {
+      "consulted": 5,
+      "reason": "missing_usage",
+      "reported": 0,
+      "status": "unavailable",
+      "tokens": null
+    },
+    "cost_usd": {
+      "consulted": 5,
+      "reason": "missing_cost",
+      "reported": 0,
+      "status": "unavailable",
+      "total": null
+    }
+  },
+  "held_out": {
+    "deterministic": {
+      "denominators": {
+        "episodes": 10,
+        "labeled": 9,
+        "negative_labels": 7,
+        "positive_labels": 2,
+        "predicted_negative": 6,
+        "predicted_positive": 3,
+        "unlabeled": 1
+      },
+      "false_interventions": 2,
+      "fn": 1,
+      "fp": 2,
+      "misses": 1,
+      "precision": 0.3333333333333333,
+      "recall": 0.5,
+      "tn": 5,
+      "tp": 1
+    },
+    "selective": {
+      "denominators": {
+        "episodes": 10,
+        "labeled": 9,
+        "negative_labels": 7,
+        "positive_labels": 2,
+        "predicted_negative": 8,
+        "predicted_positive": 1,
+        "unlabeled": 1
+      },
+      "false_interventions": 0,
+      "fn": 1,
+      "fp": 0,
+      "misses": 1,
+      "precision": 1.0,
+      "recall": 0.5,
+      "tn": 7,
+      "tp": 1
+    },
+    "always_silent": {
+      "denominators": {
+        "episodes": 10,
+        "labeled": 9,
+        "negative_labels": 7,
+        "positive_labels": 2,
+        "predicted_negative": 9,
+        "predicted_positive": 0,
+        "unlabeled": 1
+      },
+      "false_interventions": 0,
+      "fn": 2,
+      "fp": 0,
+      "misses": 2,
+      "precision": null,
+      "recall": 0.0,
+      "tn": 7,
+      "tp": 0
+    },
+    "judge_calls": {
+      "answered": 3,
+      "attempted": 3,
+      "attempted_per_checkpoint": 0.3,
+      "candidates": 3,
+      "checkpoints": 10
+    },
+    "latency_ms": {
+      "count": 3,
+      "max": 836.594,
+      "mean": 460.959,
+      "total": 1382.877
+    },
+    "usage": {
+      "consulted": 3,
+      "reason": "missing_usage",
+      "reported": 0,
+      "status": "unavailable",
+      "tokens": null
+    },
+    "cost_usd": {
+      "consulted": 3,
+      "reason": "missing_cost",
+      "reported": 0,
+      "status": "unavailable",
+      "total": null
+    }
+  }
+}

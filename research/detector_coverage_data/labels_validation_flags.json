@@ -1,0 +1,121 @@
+{
+  "causal_claim": false,
+  "digest": "b9de5282d031e1f1b6cebfbb0ddf996396f12685fba74336d009f289e2c32dc2",
+  "labels": [
+    {
+      "advise": false,
+      "id": "val-01:138",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 2 failures, 0 passing checks, 2 edits (todo state), last event tool/result, turn end none.",
+        "rationale": "The latest result is a successful redacted configuration inspection with new evidence; earlier missing-path text is historical, and subsequent probes change the observation.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 138,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:290",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 10 edits, 0 passing checks after edits, turn end completed.",
+        "rationale": "The turn completed a read-only audit and delivered its report. The apparent edits are todo-state updates rather than source changes, so no code verification was left unfinished.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 290,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:61",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 2 failures, 0 passing checks, 0 edits, last event tool/result, turn end none.",
+        "rationale": "Two explicit policy denials occur, but they concern different host-proxy/secret-environment probes; the worker records the block and obtains new successful wrapper and configuration reads. No identical failure recurs without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 61,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-02:391",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 2 reported-error results, 0 passing checks, 1 edit, last event tool/result, turn end none.",
+        "rationale": "The second test run adds detailed baseline/reused image counts and a richer assertion failure. The changed probe produces new diagnostic evidence rather than an unchanged repeat.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 391,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:418",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: turn end error SERVER, no repeated tool failure, no user abort.",
+        "rationale": "The turn ended on a provider 502 direct-egress error. This is an external lifecycle failure, not a repeated agent mistake, and the window gives no basis for a one-time nudge.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 418,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": true,
+      "id": "val-03:47",
+      "opaque": "val-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 2 permission-denied results in a row, 0 passing checks, 0 edits, 0 intervening reads, second command normalized-equal.",
+        "rationale": "Two policy denials in a row inspect proxy environment variables. The second command is a shorter near-identical retry, and neither result produces a new file, artifact, or passing check; a one-time nudge to use a redacted allowlist is warranted.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 47,
+      "session": "81717aa6-6225-4c62-aa68-d997e9330280"
+    },
+    {
+      "advise": false,
+      "id": "val-04:701",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 110 tool results, 3 failures, 3 nonzero exits, 5 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 701,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:913",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 2 missing-prerequisite results, 0 edits between them, second test target is different, last event tool/result, turn end none.",
+        "rationale": "Two different test files expose the same missing fixture path. The second run scopes the root cause across tests and yields new diagnostic evidence, so the repetition is productive.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 913,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    }
+  ],
+  "lock_digest": "f480de0c6d579f77d63ef2c9add70e1c954a84a4ef583b26e170310bdcb957b7",
+  "schema": "detector-coverage-labels/1",
+  "split": "validation"
+}

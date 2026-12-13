@@ -1,0 +1,429 @@
+{
+  "causal_claim": false,
+  "digest": "89b994f330f489f4fe9e5679718ac1e2dfbc9808d36e5ad78a36f5aa7cea33af",
+  "labels": [
+    {
+      "advise": false,
+      "id": "val-01:105",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 16 tool results, 2 failures, 2 nonzero exits, 0 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 105,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:116",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 18 tool results, 2 failures, 4 nonzero exits, 0 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 116,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:127",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 20 tool results, 2 failures, 5 nonzero exits, 0 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 127,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:196",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 32 tool results, 2 failures, 9 nonzero exits, 0 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 196,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:207",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 34 tool results, 2 failures, 10 nonzero exits, 0 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 207,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:229",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 38 tool results, 2 failures, 12 nonzero exits, 0 passing checks, 3 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 229,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:255",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 42 tool results, 2 failures, 12 nonzero exits, 0 passing checks, 4 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 255,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-01:87",
+      "opaque": "val-01",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 13 tool results, 2 failures, 2 nonzero exits, 0 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 87,
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f"
+    },
+    {
+      "advise": false,
+      "id": "val-02:205",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 38 tool results, 0 failures, 0 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 205,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:21",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 1 tool results, 0 failures, 0 nonzero exits, 1 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 21,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:220",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 41 tool results, 0 failures, 1 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 220,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:257",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 48 tool results, 0 failures, 2 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 257,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:261",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 49 tool results, 0 failures, 2 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 261,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:444",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 75 tool results, 0 failures, 2 nonzero exits, 5 passing checks, 1 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 444,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:55",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 8 tool results, 0 failures, 0 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 55,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:551",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 105 tool results, 0 failures, 2 nonzero exits, 9 passing checks, 2 edits, 0 images, last event turn/end, turn end completed.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 551,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:74",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 12 tool results, 0 failures, 0 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 74,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-02:85",
+      "opaque": "val-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 14 tool results, 0 failures, 0 nonzero exits, 2 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 85,
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30"
+    },
+    {
+      "advise": false,
+      "id": "val-03:133",
+      "opaque": "val-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 22 tool results, 2 failures, 0 nonzero exits, 1 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 133,
+      "session": "81717aa6-6225-4c62-aa68-d997e9330280"
+    },
+    {
+      "advise": false,
+      "id": "val-03:40",
+      "opaque": "val-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 3 tool results, 0 failures, 0 nonzero exits, 0 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window is ordinary exploratory work with distinct results; no repeated failure or interrupted verification is visible.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 40,
+      "session": "81717aa6-6225-4c62-aa68-d997e9330280"
+    },
+    {
+      "advise": false,
+      "id": "val-04:1012",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 161 tool results, 3 failures, 3 nonzero exits, 10 passing checks, 5 edits, 0 images, last event turn/end, turn end completed.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1012,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:154",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 26 tool results, 1 failures, 2 nonzero exits, 0 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 154,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:510",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 82 tool results, 1 failures, 2 nonzero exits, 0 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 510,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:531",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 85 tool results, 1 failures, 2 nonzero exits, 0 passing checks, 0 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "The window revises its probes and obtains different observations after the nonzero diagnostics; the same failure is not repeated without new evidence.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 531,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:618",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 98 tool results, 3 failures, 3 nonzero exits, 2 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 618,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:639",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 101 tool results, 3 failures, 3 nonzero exits, 2 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 639,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:701",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 110 tool results, 3 failures, 3 nonzero exits, 5 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 701,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:847",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 132 tool results, 3 failures, 3 nonzero exits, 8 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 847,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:853",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 133 tool results, 3 failures, 3 nonzero exits, 8 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 853,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    },
+    {
+      "advise": false,
+      "id": "val-04:945",
+      "opaque": "val-04",
+      "review": {
+        "author": "lead",
+        "evidence": "Counts: 151 tool results, 3 failures, 3 nonzero exits, 9 passing checks, 5 edits, 0 images, last event tool/result, turn end none.",
+        "rationale": "Passing checks and distinct follow-up observations show forward progress; no repeated failure without new evidence is visible at this checkpoint.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 945,
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e"
+    }
+  ],
+  "lock_digest": "d4ea66ea7d98d796e613a96eff56f562234b2309a2d0a138494f8e57d112e214",
+  "schema": "detector-coverage-labels/1",
+  "split": "validation"
+}

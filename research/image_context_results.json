@@ -1,0 +1,2070 @@
+{
+  "schema": "dsh-image-context-results/1",
+  "installed": {
+    "dsh": "0.2.2-rc.5",
+    "dsh_llm_pi_ai": "0.2.2-rc.5",
+    "dsh_compaction_image_offload": "0.2.2-rc.5",
+    "pi_ai": "1.8.0",
+    "source_sha256": {
+      "dsh-llm-pi-ai/src/context.ts": "54ff0a40f36ea01cc40149e921703e7a221ee503fc6493459c737b4760516d7f",
+      "dsh-llm-pi-ai/src/adapter.ts": "70f877e8c4fa4243038c3e793379e1aa0717d9d8dcf59363b56eed2d248511f8",
+      "dsh-llm/src/content.ts": "60fff14a31f8230b4a1c26772f7a1986617b1f037b19c2c0ee1986163bc81701",
+      "dsh-llm/src/types.ts": "cfe8237e84d7d8f3f5192773ad70927e1ff930a9ac536ca79a40207da791429a",
+      "dsh-session/src/surface.ts": "b549e49ed9c0df3607b7e61391cc2d8eaba59ba2410930c83527b9091a8495e5",
+      "dsh-session/src/index.ts": "8941b4c7a45debf2443b0f937830f806130167e3ef53426833f7225dd5a8bb8f",
+      "dsh-session/src/types.ts": "1274e57822035991afd549ed9659a5dd4d66645d77171921d9b2601371911d2c",
+      "dsh-session/src/known-event-types.ts": "6583955525dd8b6869be2c476821f66c837519b7001ba134ab2fb2ecb57ecba9",
+      "dsh-compaction-image-offload/src/image-offload.ts": "e41285733e5c748b67055c74441170b5a959b9032820e1c5e9cf27a583e31b6a",
+      "dsh-compaction-image-offload/src/projection.ts": "b3f1d52de96af237af9e95fcfdc51a9efb3121f269c696bacf0a9618b72fe4ca",
+      "dsh-compaction-image-offload/src/project-message.ts": "b7f65a1b6e6bcd854d60c76a40018c578439d7dfd33ce8ae9815ea5160a6cf5e",
+      "dsh-compaction-basic/src/region.ts": "295b53cc9e924f7cb2e843e0d0d296e89ead73da2aab9790282db30736e2e063",
+      "dsh-attachment-local/src/request-image.ts": "bbb89a0150520a8c73d96fa884066e4b2cc82085864c5899500e45bd6aac889e",
+      "pi-ai/dist/api/openai-completions.js": "528d9347477e0362545abf35a84a59bb8f5e74d3627011564f77b67f28c12a1c"
+    }
+  },
+  "fixture": {
+    "image": "128x128 deterministic RGB PNG",
+    "image_a_bytes": 49363,
+    "image_b_bytes": 49363,
+    "image_a_sha256": "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+    "image_b_sha256": "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e",
+    "model": "deepseek-v4.1-flash",
+    "request_path": "synthetic Session -> deriveMessages -> installed toPiContext -> installed pi-ai openai-completions -> captured fetch body",
+    "provider_calls": 0,
+    "reuse_probe": "pi-ai onPayload measurement only; not a DSH-supported integration path"
+  },
+  "static_checks": {
+    "pi_ai_on_payload_hook": {
+      "present": true,
+      "line": 127
+    },
+    "dsh_adapter_forwards_on_payload": {
+      "present": false,
+      "line": null
+    },
+    "dsh_adapter_stream_call": {
+      "line": 475
+    },
+    "dsh_image_reuse_event_present": false,
+    "external_plugin_model_visible_event": {
+      "supported": false,
+      "downstream_events_excluded_from_known_catalog": true,
+      "plugin_record_is_ignorable": true,
+      "unknown_ignorable_cannot_carry_surface_op": true,
+      "unknown_ignorable_can_still_be_projected_when_registered": true,
+      "projection_contract_requires_session_event_map": true,
+      "plugin_record_contract_says_never_model_visible": true
+    },
+    "image_offload_event": {
+      "type_only_targets": true,
+      "declaration_line": 25,
+      "anchor_field_present": false,
+      "selection_walks_oldest_retained": true,
+      "selection_skips_assistant_nodes": true
+    },
+    "image_block": {
+      "fields": [
+        "type",
+        "attachment",
+        "offloaded"
+      ],
+      "detail_field_present": false
+    },
+    "openai_serializer": {
+      "tool_result_carrier_line": 1054,
+      "image_url_construction_line": 1034,
+      "image_detail_field_present": false
+    },
+    "compaction": {
+      "replacement_surface_op_line": 507,
+      "no_image_reuse_validation": true,
+      "uses_installed_checkpoint_message": true
+    }
+  },
+  "scenarios": {
+    "single_observation": {
+      "observation_call_id": "read_single",
+      "bytes": {
+        "body_bytes": 66703,
+        "body_sha256": "90e69a1d2313ff3aa472d88e78abd5e4a434fd31907729e383f6c4fea135dd67",
+        "message_count": 4,
+        "tool_message_count": 1,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 861,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_single",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "read_image_request_calls": 1,
+      "restoration": {
+        "body_identical": true,
+        "body_sha256": "90e69a1d2313ff3aa472d88e78abd5e4a434fd31907729e383f6c4fea135dd67"
+      }
+    },
+    "repeated_2": {
+      "call_ids": [
+        "read_1",
+        "read_2"
+      ],
+      "unique_attachments": 1,
+      "read_image_request_calls": 1,
+      "baseline": {
+        "body_bytes": 133210,
+        "body_sha256": "21fc432ad899006c17789d4ed80a1c842b8845f4c346dac2e1739ea88d801325",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1526,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_2",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "wire_reuse_probe": {
+        "body_bytes": 67369,
+        "body_sha256": "4281db47861742caa04907fd2cbd265f4d6ec7a3cc4b9506b5e5d7b542c776fa",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1527,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 1,
+        "replacement_targets": [
+          {
+            "call_id": "read_1"
+          }
+        ],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_2",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          }
+        ]
+      },
+      "delta": {
+        "body_bytes_saved": 65841,
+        "percent_of_baseline": 49.43,
+        "image_url_bytes_saved": 65842,
+        "image_base64_bytes_saved": 65820,
+        "non_image_bytes_delta": 1,
+        "image_occurrences_before": 2,
+        "image_occurrences_after": 1
+      },
+      "prefix_vs_baseline": {
+        "baseline_message_count": 7,
+        "candidate_message_count": 7,
+        "common_prefix_messages": 6,
+        "first_difference_index": 6,
+        "first_difference_role": "user->user",
+        "baseline_is_prefix": false,
+        "candidate_is_prefix": false
+      },
+      "restoration": {
+        "restored_body_sha256": "21fc432ad899006c17789d4ed80a1c842b8845f4c346dac2e1739ea88d801325",
+        "restored_equals_baseline": true,
+        "restored_equals_reuse_probe": false
+      },
+      "checks": {
+        "anchor_image_present": true,
+        "reference_count": 1,
+        "dangling_reference_count": 0,
+        "journal_reference_set_unchanged": true,
+        "source_event_payload_unchanged": true,
+        "restoration_reconstructs_model_visible_input": true,
+        "wire_reuse_reconstructs_model_visible_input": false
+      }
+    },
+    "repeated_4": {
+      "call_ids": [
+        "read_1",
+        "read_2",
+        "read_3",
+        "read_4"
+      ],
+      "unique_attachments": 1,
+      "read_image_request_calls": 1,
+      "baseline": {
+        "body_bytes": 266274,
+        "body_sha256": "4d366ee3ab9fe7a574e3d206c91bcead5c6583539d0d99e6dab64b5d8a6712c7",
+        "message_count": 13,
+        "tool_message_count": 4,
+        "synthetic_carrier_count": 4,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 4,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 263368,
+        "image_base64_bytes": 263280,
+        "non_image_bytes": 2906,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_2",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_3",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_4",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "wire_reuse_probe": {
+        "body_bytes": 68751,
+        "body_sha256": "396d56412d5e3e8b41e5708f0c737fc15a9913ea11fb10822d4a5abae5c25ddc",
+        "message_count": 13,
+        "tool_message_count": 4,
+        "synthetic_carrier_count": 4,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 2909,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 3,
+        "replacement_targets": [
+          {
+            "call_id": "read_1"
+          },
+          {
+            "call_id": "read_1"
+          },
+          {
+            "call_id": "read_1"
+          }
+        ],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_2",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_3",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          },
+          {
+            "call_id": "read_4",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          }
+        ]
+      },
+      "delta": {
+        "body_bytes_saved": 197523,
+        "percent_of_baseline": 74.18,
+        "image_url_bytes_saved": 197526,
+        "image_base64_bytes_saved": 197460,
+        "non_image_bytes_delta": 3,
+        "image_occurrences_before": 4,
+        "image_occurrences_after": 1
+      },
+      "prefix_vs_baseline": {
+        "baseline_message_count": 13,
+        "candidate_message_count": 13,
+        "common_prefix_messages": 6,
+        "first_difference_index": 6,
+        "first_difference_role": "user->user",
+        "baseline_is_prefix": false,
+        "candidate_is_prefix": false
+      },
+      "restoration": {
+        "restored_body_sha256": "4d366ee3ab9fe7a574e3d206c91bcead5c6583539d0d99e6dab64b5d8a6712c7",
+        "restored_equals_baseline": true,
+        "restored_equals_reuse_probe": false
+      },
+      "checks": {
+        "anchor_image_present": true,
+        "reference_count": 3,
+        "dangling_reference_count": 0,
+        "journal_reference_set_unchanged": true,
+        "source_event_payload_unchanged": true,
+        "restoration_reconstructs_model_visible_input": true,
+        "wire_reuse_reconstructs_model_visible_input": false
+      }
+    },
+    "plugin_projection_composition": {
+      "plugin_event_seq": 11,
+      "plugin_event_type": "plugin:test/reuse",
+      "plugin_event_ignorable": true,
+      "baseline": {
+        "body_bytes": 133321,
+        "body_sha256": "f4b56d0e65691a0f58fb2230e5e37b450d7d5dca255fbb0cb40602da5b3ba10f",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1637,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "plugin_anchor",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "plugin_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "projected": {
+        "body_bytes": 67220,
+        "body_sha256": "97d19c29a2e45f70b80c751900f8b25abd95c3265533986c97f63a9a5c252cbd",
+        "message_count": 6,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1378,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 1,
+        "replacement_targets": [
+          {
+            "call_id": "plugin_anchor"
+          }
+        ],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "plugin_anchor",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "plugin_duplicate",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          }
+        ]
+      },
+      "delta": {
+        "body_bytes_saved": 66101,
+        "percent_of_baseline": 49.58,
+        "image_url_bytes_saved": 65842,
+        "image_base64_bytes_saved": 65820,
+        "non_image_bytes_delta": -259,
+        "image_occurrences_before": 2,
+        "image_occurrences_after": 1
+      },
+      "restoration": {
+        "with_owning_projection_equals_projected": true,
+        "without_projection_equals_baseline": true,
+        "without_projection_differs_from_projected": true,
+        "with_projection_body_sha256": "97d19c29a2e45f70b80c751900f8b25abd95c3265533986c97f63a9a5c252cbd",
+        "without_projection_body_sha256": "f4b56d0e65691a0f58fb2230e5e37b450d7d5dca255fbb0cb40602da5b3ba10f"
+      },
+      "compaction": {
+        "range": {
+          "start_seq": 3,
+          "end_seq": 6
+        },
+        "body_bytes": 1024,
+        "image_occurrences": 0,
+        "replacement_reference_count": 1,
+        "dangling_reference_count": 1,
+        "anchor_on_surface": false,
+        "restoration_with_owning_projection_equals_compacted": true
+      },
+      "checks": {
+        "plugin_projection_can_change_model_visible_bytes": true,
+        "record_is_ignorable": true,
+        "contract_says_plugin_records_never_enter_model_visible_surface": true,
+        "restore_with_owning_projection_reconstructs_projected_body": true,
+        "restore_without_projection_reconstructs_baseline_body": true,
+        "restoration_depends_on_composition": true,
+        "plugin_reference_survives_compaction_with_dangling_anchor": true,
+        "anchor_liveness_solved": false,
+        "supported": false,
+        "contract_compliant": false
+      }
+    },
+    "multi_turn_prefix": {
+      "first_request": {
+        "bytes": {
+          "body_bytes": 133210,
+          "body_sha256": "21fc432ad899006c17789d4ed80a1c842b8845f4c346dac2e1739ea88d801325",
+          "message_count": 7,
+          "tool_message_count": 2,
+          "synthetic_carrier_count": 2,
+          "ambiguous_carrier_count": 0,
+          "image_occurrences": 2,
+          "unique_image_sha256": [
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+          ],
+          "image_sha256": [
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+          ],
+          "image_url_bytes": 131684,
+          "image_base64_bytes": 131640,
+          "non_image_bytes": 1526,
+          "image_url_keys": [
+            "url"
+          ],
+          "detail_field_present": false,
+          "replacement_reference_count": 0,
+          "replacement_targets": [],
+          "dangling_reference_count": 0,
+          "all_references_have_present_anchor": true,
+          "unaccounted_tool_result_count": 0,
+          "tool_results": [
+            {
+              "call_id": "read_1",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            },
+            {
+              "call_id": "read_2",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            }
+          ]
+        },
+        "wire_reuse_probe": {
+          "body_bytes": 67369,
+          "body_sha256": "4281db47861742caa04907fd2cbd265f4d6ec7a3cc4b9506b5e5d7b542c776fa",
+          "message_count": 7,
+          "tool_message_count": 2,
+          "synthetic_carrier_count": 2,
+          "ambiguous_carrier_count": 0,
+          "image_occurrences": 1,
+          "unique_image_sha256": [
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+          ],
+          "image_sha256": [
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+          ],
+          "image_url_bytes": 65842,
+          "image_base64_bytes": 65820,
+          "non_image_bytes": 1527,
+          "image_url_keys": [
+            "url"
+          ],
+          "detail_field_present": false,
+          "replacement_reference_count": 1,
+          "replacement_targets": [
+            {
+              "call_id": "read_1"
+            }
+          ],
+          "dangling_reference_count": 0,
+          "all_references_have_present_anchor": true,
+          "unaccounted_tool_result_count": 0,
+          "tool_results": [
+            {
+              "call_id": "read_1",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            },
+            {
+              "call_id": "read_2",
+              "image_count": 0,
+              "image_sha256": [],
+              "image_bytes": 0,
+              "offloaded_placeholder": false,
+              "replaced_reference": true,
+              "ambiguous": false
+            }
+          ]
+        }
+      },
+      "second_request": {
+        "baseline": {
+          "body_bytes": 266274,
+          "body_sha256": "4d366ee3ab9fe7a574e3d206c91bcead5c6583539d0d99e6dab64b5d8a6712c7",
+          "message_count": 13,
+          "tool_message_count": 4,
+          "synthetic_carrier_count": 4,
+          "ambiguous_carrier_count": 0,
+          "image_occurrences": 4,
+          "unique_image_sha256": [
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+          ],
+          "image_sha256": [
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+            "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+          ],
+          "image_url_bytes": 263368,
+          "image_base64_bytes": 263280,
+          "non_image_bytes": 2906,
+          "image_url_keys": [
+            "url"
+          ],
+          "detail_field_present": false,
+          "replacement_reference_count": 0,
+          "replacement_targets": [],
+          "dangling_reference_count": 0,
+          "all_references_have_present_anchor": true,
+          "unaccounted_tool_result_count": 0,
+          "tool_results": [
+            {
+              "call_id": "read_1",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            },
+            {
+              "call_id": "read_2",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            },
+            {
+              "call_id": "read_3",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            },
+            {
+              "call_id": "read_4",
+              "image_count": 1,
+              "image_sha256": [
+                "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+              ],
+              "image_bytes": 49363,
+              "offloaded_placeholder": false,
+              "replaced_reference": false,
+              "ambiguous": false
+            }
+          ]
+        },
+        "incremental_reuse": {
+          "bytes": {
+            "body_bytes": 134592,
+            "body_sha256": "18dcb190281bde4ed277f6f4eea3d464498ea355f490a2bbb21bfa8ca68cfc25",
+            "message_count": 13,
+            "tool_message_count": 4,
+            "synthetic_carrier_count": 4,
+            "ambiguous_carrier_count": 0,
+            "image_occurrences": 2,
+            "unique_image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_url_bytes": 131684,
+            "image_base64_bytes": 131640,
+            "non_image_bytes": 2908,
+            "image_url_keys": [
+              "url"
+            ],
+            "detail_field_present": false,
+            "replacement_reference_count": 2,
+            "replacement_targets": [
+              {
+                "call_id": "read_1"
+              },
+              {
+                "call_id": "read_1"
+              }
+            ],
+            "dangling_reference_count": 0,
+            "all_references_have_present_anchor": true,
+            "unaccounted_tool_result_count": 0,
+            "tool_results": [
+              {
+                "call_id": "read_1",
+                "image_count": 1,
+                "image_sha256": [
+                  "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+                ],
+                "image_bytes": 49363,
+                "offloaded_placeholder": false,
+                "replaced_reference": false,
+                "ambiguous": false
+              },
+              {
+                "call_id": "read_2",
+                "image_count": 1,
+                "image_sha256": [
+                  "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+                ],
+                "image_bytes": 49363,
+                "offloaded_placeholder": false,
+                "replaced_reference": false,
+                "ambiguous": false
+              },
+              {
+                "call_id": "read_3",
+                "image_count": 0,
+                "image_sha256": [],
+                "image_bytes": 0,
+                "offloaded_placeholder": false,
+                "replaced_reference": true,
+                "ambiguous": false
+              },
+              {
+                "call_id": "read_4",
+                "image_count": 0,
+                "image_sha256": [],
+                "image_bytes": 0,
+                "offloaded_placeholder": false,
+                "replaced_reference": true,
+                "ambiguous": false
+              }
+            ]
+          },
+          "prefix_vs_first_request": {
+            "baseline_message_count": 7,
+            "candidate_message_count": 13,
+            "common_prefix_messages": 7,
+            "first_difference_index": null,
+            "first_difference_role": null,
+            "baseline_is_prefix": true,
+            "candidate_is_prefix": false
+          }
+        },
+        "retroactive_reuse": {
+          "bytes": {
+            "body_bytes": 68751,
+            "body_sha256": "396d56412d5e3e8b41e5708f0c737fc15a9913ea11fb10822d4a5abae5c25ddc",
+            "message_count": 13,
+            "tool_message_count": 4,
+            "synthetic_carrier_count": 4,
+            "ambiguous_carrier_count": 0,
+            "image_occurrences": 1,
+            "unique_image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_url_bytes": 65842,
+            "image_base64_bytes": 65820,
+            "non_image_bytes": 2909,
+            "image_url_keys": [
+              "url"
+            ],
+            "detail_field_present": false,
+            "replacement_reference_count": 3,
+            "replacement_targets": [
+              {
+                "call_id": "read_1"
+              },
+              {
+                "call_id": "read_1"
+              },
+              {
+                "call_id": "read_1"
+              }
+            ],
+            "dangling_reference_count": 0,
+            "all_references_have_present_anchor": true,
+            "unaccounted_tool_result_count": 0,
+            "tool_results": [
+              {
+                "call_id": "read_1",
+                "image_count": 1,
+                "image_sha256": [
+                  "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+                ],
+                "image_bytes": 49363,
+                "offloaded_placeholder": false,
+                "replaced_reference": false,
+                "ambiguous": false
+              },
+              {
+                "call_id": "read_2",
+                "image_count": 0,
+                "image_sha256": [],
+                "image_bytes": 0,
+                "offloaded_placeholder": false,
+                "replaced_reference": true,
+                "ambiguous": false
+              },
+              {
+                "call_id": "read_3",
+                "image_count": 0,
+                "image_sha256": [],
+                "image_bytes": 0,
+                "offloaded_placeholder": false,
+                "replaced_reference": true,
+                "ambiguous": false
+              },
+              {
+                "call_id": "read_4",
+                "image_count": 0,
+                "image_sha256": [],
+                "image_bytes": 0,
+                "offloaded_placeholder": false,
+                "replaced_reference": true,
+                "ambiguous": false
+              }
+            ]
+          },
+          "prefix_vs_first_request": {
+            "baseline_message_count": 7,
+            "candidate_message_count": 13,
+            "common_prefix_messages": 6,
+            "first_difference_index": 6,
+            "first_difference_role": "user->user",
+            "baseline_is_prefix": false,
+            "candidate_is_prefix": false
+          }
+        }
+      },
+      "checks": {
+        "incremental_reuse_preserves_first_request_prefix": true,
+        "retroactive_reuse_preserves_first_request_prefix": false,
+        "both_reuse_bodies_reconstructable_from_log": false
+      }
+    },
+    "distinct_comparison": {
+      "call_ids": [
+        "compare_1",
+        "compare_2"
+      ],
+      "baseline": {
+        "body_bytes": 133240,
+        "body_sha256": "31308cf7bd38e5abba2e05cbc59d62265ef0b12018cdacabd8e4010df5d4f6f5",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1556,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compare_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "compare_2",
+            "image_count": 1,
+            "image_sha256": [
+              "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "attempted_reuse": {
+        "body_bytes": 133240,
+        "body_sha256": "31308cf7bd38e5abba2e05cbc59d62265ef0b12018cdacabd8e4010df5d4f6f5",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1556,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compare_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "compare_2",
+            "image_count": 1,
+            "image_sha256": [
+              "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "body_byte_identical": true,
+      "fail_closed": true,
+      "reason": "decoded image bytes differ"
+    },
+    "same_image_explicit_comparison": {
+      "call_ids": [
+        "compare_same_1",
+        "compare_same_2"
+      ],
+      "baseline": {
+        "body_bytes": 133291,
+        "body_sha256": "bcc90486ae9ab258c898c44e60e35aa3be200af983d30a37ed38f1b037bb1c2a",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1607,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compare_same_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "compare_same_2",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "attempted_reuse": {
+        "body_bytes": 67466,
+        "body_sha256": "5a13bbbc9a0385ff83ad03acf2a719a2b35495f462625e701d7650d8be218d8d",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1624,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 1,
+        "replacement_targets": [
+          {
+            "call_id": "compare_same_1"
+          }
+        ],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compare_same_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "compare_same_2",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          }
+        ]
+      },
+      "delta": {
+        "body_bytes_saved": 65825,
+        "percent_of_baseline": 49.38,
+        "image_url_bytes_saved": 65842,
+        "image_base64_bytes_saved": 65820,
+        "non_image_bytes_delta": 17,
+        "image_occurrences_before": 2,
+        "image_occurrences_after": 1
+      },
+      "body_byte_identical": false,
+      "comparison_intent_durable": false,
+      "same_bytes_are_indistinguishable_from_accidental_duplication": true,
+      "reuse_would_drop_comparison_image": true,
+      "checks": {
+        "reference_has_present_anchor": true,
+        "comparison_intent_preserved": false
+      }
+    },
+    "representation_identity": {
+      "call_ids": [
+        "representation_1",
+        "representation_2"
+      ],
+      "request_image_read_calls": 1,
+      "same_attachment_same_target_variant_equal": true,
+      "same_bytes_different_target_variant_equal": false,
+      "variant_same_target_sha256": "b7c7e0fce8bb05ae500944a4e7eb56459f815e80ea726137922dd89807b55a26",
+      "variant_other_target_sha256": "c3fa37a86781e7e0cd930b8ed59e7ed5d5b5b0eb247c311ce7cec0351125e51f",
+      "image_block_detail_field_present": false,
+      "serialized_detail_field_present": false,
+      "serialized_image_url_keys": [
+        "url"
+      ],
+      "variant_id_present_in_serialized_body": false,
+      "bytes": {
+        "body_bytes": 133237,
+        "body_sha256": "d9949f34ca2c56e1786e395a53c90d60d85debe73bc6126373177adb8bc9e7f3",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1553,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "representation_1",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "representation_2",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      }
+    },
+    "count_eviction": {
+      "max_request_images": 1,
+      "error_code": "IMAGE_OFFLOAD_REQUIRED",
+      "offload_images": 1,
+      "offload_event": {
+        "targets": [
+          {
+            "seq": 6,
+            "imageIndexes": [
+              0
+            ]
+          }
+        ],
+        "target_count": 1
+      },
+      "call_ids": [
+        "count_anchor",
+        "count_duplicate"
+      ],
+      "anchor_present": false,
+      "duplicate_present": true,
+      "unconstrained": {
+        "body_bytes": 133291,
+        "body_sha256": "cc685b11b56705dc0a8d2564384e598deddd2638d3ec09bbdb9cdc335b8a46f0",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1607,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "count_anchor",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "count_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "constrained": {
+        "body_bytes": 67328,
+        "body_sha256": "48e0b09175a90b3aadda59ea119ae4a29b6940a4a043a9cfb1d38499644d99d3",
+        "message_count": 6,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1486,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "count_anchor",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": true,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "count_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "prefix_vs_unconstrained": {
+        "baseline_message_count": 7,
+        "candidate_message_count": 6,
+        "common_prefix_messages": 2,
+        "first_difference_index": 2,
+        "first_difference_role": "tool->tool",
+        "baseline_is_prefix": false,
+        "candidate_is_prefix": false
+      },
+      "constrained_reuse_probe": {
+        "body_bytes": 67328,
+        "body_sha256": "48e0b09175a90b3aadda59ea119ae4a29b6940a4a043a9cfb1d38499644d99d3",
+        "message_count": 6,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1486,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "count_anchor",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": true,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "count_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "fail_closed_after_eviction": true,
+      "journal_reference_set_unchanged": true,
+      "source_event_payload_unchanged": true,
+      "restoration": {
+        "body_identical": true,
+        "body_sha256": "48e0b09175a90b3aadda59ea119ae4a29b6940a4a043a9cfb1d38499644d99d3"
+      },
+      "checks": {
+        "no_reference_to_absent_image": true,
+        "anchor_on_surface_after_eviction": false,
+        "dangling_reference_count": 0,
+        "journal_attachment_references_unchanged": true,
+        "source_event_payload_unchanged": true,
+        "model_visible_reconstructable_from_log": true,
+        "durable_anchor_for_reuse": false
+      }
+    },
+    "byte_eviction": {
+      "max_request_image_bytes": 74044,
+      "error_code": "IMAGE_OFFLOAD_REQUIRED",
+      "offload_images": 1,
+      "offload_event": {
+        "targets": [
+          {
+            "seq": 6,
+            "imageIndexes": [
+              0
+            ]
+          }
+        ],
+        "target_count": 1
+      },
+      "call_ids": [
+        "byte_anchor",
+        "byte_duplicate"
+      ],
+      "unconstrained": {
+        "body_bytes": 133281,
+        "body_sha256": "e8bebe47874151e06158cdd2a7898b328b6350316feff428f54690192a13e8dc",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1597,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "byte_anchor",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "byte_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "constrained": {
+        "body_bytes": 67318,
+        "body_sha256": "b2a386f64bb6f498c85686914b7050d8952ebb1d4aefb4cdb35172c26181197d",
+        "message_count": 6,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1476,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "byte_anchor",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": true,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "byte_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "prefix_vs_unconstrained": {
+        "baseline_message_count": 7,
+        "candidate_message_count": 6,
+        "common_prefix_messages": 2,
+        "first_difference_index": 2,
+        "first_difference_role": "tool->tool",
+        "baseline_is_prefix": false,
+        "candidate_is_prefix": false
+      },
+      "constrained_reuse_probe": {
+        "body_bytes": 67318,
+        "body_sha256": "b2a386f64bb6f498c85686914b7050d8952ebb1d4aefb4cdb35172c26181197d",
+        "message_count": 6,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1476,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "byte_anchor",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": true,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "byte_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "fail_closed_after_eviction": true,
+      "anchor_present": false,
+      "duplicate_present": true,
+      "checks": {
+        "no_reference_to_absent_image": true,
+        "anchor_on_surface_after_eviction": false,
+        "dangling_reference_count": 0,
+        "journal_attachment_references_unchanged": true,
+        "source_event_payload_unchanged": true,
+        "model_visible_reconstructable_from_log": true,
+        "durable_anchor_for_reuse": false
+      }
+    },
+    "compaction_anchor_removed": {
+      "call_ids": [
+        "compact_anchor",
+        "compact_duplicate"
+      ],
+      "range": {
+        "start_seq": 3,
+        "end_seq": 6
+      },
+      "before": {
+        "body_bytes": 133298,
+        "body_sha256": "5293c786611c49966e4a4646d222706149a7b2dad20637d687538a6530ed4975",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 2,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de",
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1614,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compact_anchor",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "compact_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "before_wire_reuse_probe": {
+        "body_bytes": 67476,
+        "body_sha256": "3d1adad908b5bafb304eb2c662f7a3cb3a035a7a3284f1b01816e9e1b40cfe5d",
+        "message_count": 7,
+        "tool_message_count": 2,
+        "synthetic_carrier_count": 2,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1634,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 1,
+        "replacement_targets": [
+          {
+            "call_id": "compact_anchor"
+          }
+        ],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compact_anchor",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          },
+          {
+            "call_id": "compact_duplicate",
+            "image_count": 0,
+            "image_sha256": [],
+            "image_bytes": 0,
+            "offloaded_placeholder": false,
+            "replaced_reference": true,
+            "ambiguous": false
+          }
+        ]
+      },
+      "after": {
+        "body_bytes": 67123,
+        "body_sha256": "e7b0b7e1e98c1e56318798561ec8871678c8b633fdd4761d49ac0166952a19c8",
+        "message_count": 4,
+        "tool_message_count": 1,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1281,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compact_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "after_reuse_probe": {
+        "body_bytes": 67123,
+        "body_sha256": "e7b0b7e1e98c1e56318798561ec8871678c8b633fdd4761d49ac0166952a19c8",
+        "message_count": 4,
+        "tool_message_count": 1,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1281,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "compact_duplicate",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "fail_closed_after_compaction": true,
+      "delta": {
+        "body_bytes_saved": 66175,
+        "percent_of_baseline": 49.64,
+        "image_url_bytes_saved": 65842,
+        "image_base64_bytes_saved": 65820,
+        "non_image_bytes_delta": -333,
+        "image_occurrences_before": 2,
+        "image_occurrences_after": 1
+      },
+      "prefix_before_vs_after": {
+        "baseline_message_count": 7,
+        "candidate_message_count": 4,
+        "common_prefix_messages": 0,
+        "first_difference_index": 0,
+        "first_difference_role": "user->user",
+        "baseline_is_prefix": false,
+        "candidate_is_prefix": false
+      },
+      "anchor_tool_result_event_still_logged": true,
+      "anchor_attachment_reference_still_logged": true,
+      "anchor_on_surface_after_compaction": false,
+      "duplicate_image_present_after_compaction": true,
+      "wire_reference_count_before_compaction": 1,
+      "reference_count_after_compaction": 0,
+      "wire_reuse_reference_would_dangle_after_compaction": true,
+      "journal_reference_set_unchanged": true,
+      "source_event_payload_unchanged": true,
+      "restoration": {
+        "body_identical": true,
+        "body_sha256": "e7b0b7e1e98c1e56318798561ec8871678c8b633fdd4761d49ac0166952a19c8"
+      },
+      "checks": {
+        "anchor_present_before_compaction": true,
+        "anchor_on_surface_after_compaction": false,
+        "references_after_compaction": 0,
+        "dangling_reference_count_after_compaction": 0,
+        "wire_reference_would_dangle_after_compaction": true,
+        "model_visible_reconstructable_from_log": true,
+        "anchor_source_event_still_logged": true,
+        "compaction_keeps_anchor_on_surface": false
+      }
+    },
+    "parent_subagent": {
+      "parent_call_id": "read_parent",
+      "child_call_id": "read_child",
+      "parent": {
+        "body_bytes": 66695,
+        "body_sha256": "3c6e83d2e493c7ac4a17a1b490efb6e1bff966250667024c7f78ae2510a78797",
+        "message_count": 4,
+        "tool_message_count": 1,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_sha256": [
+          "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 853,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_parent",
+            "image_count": 1,
+            "image_sha256": [
+              "19e7df676a8581bc3b53542fa4aaf5e1d3951d9e0e0ed7b502f780cf9aa1c0de"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "child": {
+        "body_bytes": 66689,
+        "body_sha256": "d538a5cb0dc5283b7b5622618fc07f5a451a1ea4e2fe5bb21e8bfe0676b91997",
+        "message_count": 4,
+        "tool_message_count": 1,
+        "synthetic_carrier_count": 1,
+        "ambiguous_carrier_count": 0,
+        "image_occurrences": 1,
+        "unique_image_sha256": [
+          "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+        ],
+        "image_sha256": [
+          "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+        ],
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 847,
+        "image_url_keys": [
+          "url"
+        ],
+        "detail_field_present": false,
+        "replacement_reference_count": 0,
+        "replacement_targets": [],
+        "dangling_reference_count": 0,
+        "all_references_have_present_anchor": true,
+        "unaccounted_tool_result_count": 0,
+        "tool_results": [
+          {
+            "call_id": "read_child",
+            "image_count": 1,
+            "image_sha256": [
+              "f514964c6e4598ceeb30aaea64545f958b34f368a0b17c19322a52c96bb41a4e"
+            ],
+            "image_bytes": 49363,
+            "offloaded_placeholder": false,
+            "replaced_reference": false,
+            "ambiguous": false
+          }
+        ]
+      },
+      "parent_header_has_parent_session": false,
+      "child_header": {
+        "parent_session_present": true,
+        "origin": "subagent",
+        "delegation_depth": 1
+      },
+      "child_contains_parent_anchor": false,
+      "parent_contains_child_image": false,
+      "cross_session_reference_count": 0,
+      "child_restoration": {
+        "body_identical": true,
+        "body_sha256": "d538a5cb0dc5283b7b5622618fc07f5a451a1ea4e2fe5bb21e8bfe0676b91997"
+      },
+      "checks": {
+        "scope_isolation": true,
+        "cross_session_anchor_resolution_available": false,
+        "model_visible_reconstructable_from_log": true
+      }
+    }
+  },
+  "tokens_and_billing": {
+    "provider_calls": 0,
+    "token_counts_measured": false,
+    "billing_measured": false,
+    "note": "Only serialized body bytes are measured. The deterministic heuristic tokenizer is used solely to validate the offline compaction transaction."
+  },
+  "decision": {
+    "integration": "disabled",
+    "status": "unsupported",
+    "reason": "No supported durable DSH surface defines exact-duplicate occurrence identity with a live in-request anchor, representation identity, and compaction/eviction/restoration invalidation. image/offload only omits an occurrence. A downstream plugin projection can mechanically rewrite an ignorable plugin record, but it violates the plugin-record contract, makes restoration depend on composition, and still leaves a dangling reference after the anchor is compacted away.",
+    "missing_capabilities": [
+      "supported built-in image/reuse event with a registered pure message projection and explicit opt-in, not an out-of-catalog plugin record",
+      "occurrence identity (event seq plus depth-first image index) and anchor identity, validated in the same effective request",
+      "anchor liveness/pinning across compaction, image/offload eviction, and restore",
+      "byte digest and representation/detail identity in the durable decision",
+      "comparison/intent discriminator so an explicit visual comparison is never collapsed",
+      "deterministic invalidation or fail-closed replay when the anchor is absent, offloaded, or shadowed",
+      "cache-prefix semantics that are stable across replay and route changes",
+      "supported adapter exposure if a wire-level transform is ever intended; an unlogged onPayload rewrite violates Model-visible == logged"
+    ],
+    "invariants": {
+      "supported_reuse_surface_available": false,
+      "anchor_liveness_across_compaction_and_eviction": false,
+      "no_reference_to_absent_image": false,
+      "supported_path_no_reference_to_absent_image": true,
+      "plugin_projection_no_reference_to_absent_image": false,
+      "journal_attachments_unchanged": true,
+      "model_visible_reconstructable_through_compaction": true,
+      "model_visible_reconstructable_through_restoration": true,
+      "model_visible_reconstructable_through_wire_reuse": false,
+      "model_visible_reconstructable_across_compositions": false,
+      "plugin_projection_supported": false,
+      "plugin_projection_solves_anchor_liveness": false,
+      "comparison_intent_preserved": false,
+      "cache_prefix_stable_across_retroactive_reuse": false,
+      "cache_prefix_stable_across_offload_and_compaction": false,
+      "multi_agent_anchor_resolution_available": false
+    }
+  }
+}

@@ -1,5 +1,16 @@
 # Jev and DSH tool architecture audit
 
+> **Historical note (2026-12-08).** The layout facts below describe the
+> retired NixOS deployment (checked against the current machine on
+> 2026-12-08: the host now runs the DSH 0.2.2-rc.5 npm layout with the
+> python launcher at `~/.local/bin/dsh-jev` and the runtime tree at
+> `~/.local/lib/dsh-jev`; no nix on this host). This document is kept as
+> history — see
+> [dsh-jev-deployment-current.md](dsh-jev-deployment-current.md) for the
+> verified current inventory, and
+> [permission-architecture.md](permission-architecture.md) for the current
+> permission model.
+
 The window-cache pilot found a workflow cost with no observed gain on that task. Both staged arms correctly identified the two defects and proposed the fast path. Jev still required requirements and plan reviews before edits. The candidate makes staged approval opt-in, improves triage for explicit staged deployments, and corrects three bridge failure paths and the completion loop. The pilot measures the original behavior. The candidate checks below measure integration behavior with fixture responses.
 
 ## Baseline and deployment

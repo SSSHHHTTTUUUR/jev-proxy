@@ -136,3 +136,24 @@ course_check_interval_turns = 6
 # Opt in to course nudges only after two failed verifier runs within Execute.
 # The interval above also sets the minimum tool steps between nudges.
 adaptive_course_checks = false
+
+# Approval-assist backend (design C3): "off" (default) or "assist". With
+# "assist", POST /jev/approval-assess answers the bridge's escalation
+# payloads: writes fully under a scope root match deterministically, and
+# everything else (partially in scope, or delete/exec class) goes to the
+# judge as one typed boolean question. Unknown values fail the strict
+# parse, so the feature always fails closed to off.
+approval_assist = "off"
+
+# Scope roots for approval assist. Only present when
+# approval_assist = "assist"; at most 8 entries. Each entry grants the
+# "write" operation class under its root — exec and delete classes never
+# auto-match. GET /jev/config reports these roots so the bridge can
+# reconcile.
+# [[approval_assist_scope]]
+# root = "/home/you/projects"
+# modes = ["write"]
+
+# Grants the bridge may hand out per worker session before it stops
+# matching and falls back to the next approval path. Default 8.
+approval_assist_max_grants = 8

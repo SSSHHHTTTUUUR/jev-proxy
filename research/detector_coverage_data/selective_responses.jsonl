@@ -1,0 +1,14 @@
+{"answer": "uncertain", "latency_seconds": 0.961611, "provider_cost": null, "provider_usage": null, "request_sha256": "7e2c5caf789106dab26150744ac8d5f7223c9c29d257366e65cf7806030cff6b"}
+{"answer": "advise", "latency_seconds": 0.35573200000000005, "provider_cost": null, "provider_usage": null, "request_sha256": "81d58a020ac08d7685f4f6322463a5eb1cb53485c49d1d5dcbba5788f640e9c9"}
+{"answer": "uncertain", "latency_seconds": 0.399, "provider_cost": null, "provider_usage": null, "request_sha256": "cbc03630ff0703fb29993ec5b41d9d5990b28ae143661cc822a12cf41462ac3a"}
+{"answer": "uncertain", "latency_seconds": 0.42228899999999997, "provider_cost": null, "provider_usage": null, "request_sha256": "2a613701959665356a14d6d721a40d855fffc4681bc6274c384d11016f883ea0"}
+{"answer": "advise", "latency_seconds": 0.375867, "provider_cost": null, "provider_usage": null, "request_sha256": "8484257eefa4370f239985e4911186f5d5f6a5b0e23d9b0956d5e3a03bb1f654"}
+{"answer": "uncertain", "latency_seconds": 0.381722, "provider_cost": null, "provider_usage": null, "request_sha256": "726384c9990b757c3aef6907110fb02119a9a627d34b2e0a4c8923e0841f2ad5"}
+{"answer": "uncertain", "latency_seconds": 0.473901, "provider_cost": null, "provider_usage": null, "request_sha256": "0bcf894975ae25f05ad5fd71f613bf42574952cde41ff10b975adfdc5803be21"}
+{"answer": "uncertain", "latency_seconds": 0.40105599999999997, "provider_cost": null, "provider_usage": null, "request_sha256": "63b32728d211a04fb262f60c3a2a6356fe41cdab3604674346076f9c4d307a89"}
+{"answer": "uncertain", "latency_seconds": 0.370911, "provider_cost": null, "provider_usage": null, "request_sha256": "239d78afd47bda0390c1f7704fe54737e2b448ec1e73e2f7328dfb3196f910d7"}
+{"answer": "advise", "latency_seconds": 0.379085, "provider_cost": null, "provider_usage": null, "request_sha256": "a4e1fa357c728cb101eddf8e0403880d24073c09e1426dbe014edccc129776d5"}
+{"answer": "uncertain", "latency_seconds": 0.307856, "provider_cost": null, "provider_usage": null, "request_sha256": "4d0ba87ac30fa7308f7189566837e54508c94771f1196b00bd80aad8c5496fb5"}
+{"answer": "uncertain", "latency_seconds": 0.379002, "provider_cost": null, "provider_usage": null, "request_sha256": "31e1cb1baba86dccea4c3c05ff2ce7e843f3ad8ba47d8821af4a6faa9190fe3f"}
+{"answer": "uncertain", "latency_seconds": 0.32622500000000004, "provider_cost": null, "provider_usage": null, "request_sha256": "74ab6b7b9a0870dadc84dd14e33ea82022cce6e219fbf0c49f1e63813ebece8f"}
+{"answer": "uncertain", "latency_seconds": 0.305991, "provider_cost": null, "provider_usage": null, "request_sha256": "de97c6b970f15a10bc2a8c5b8f01db242d378cd36e88a7fa4477abb91f710559"}

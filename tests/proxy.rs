@@ -15,7 +15,8 @@ use axum::Router;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use jev_proxy::{
-    Cli, FileConfig, Mode, ModelPin, ProxyApp, Settings, TuiField, TuiNotice, WorkflowMode,
+    ApprovalAssist, ApprovalAssistScope, Cli, FileConfig, Mode, ModelPin, ProxyApp, Settings,
+    TuiField, TuiNotice, WorkflowMode,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -874,6 +875,25 @@ async fn pin_warning_header_is_one_shot_per_model() {
         );
         assert_eq!(response.text().await.unwrap(), chat_sse_body());
     }
+    // The one-shot header is per model: a different unpinned model warns
+    // again, and the log records the change (dedup is per requested model,
+    // so identical repeats stay silent instead of one line per request).
+    let mut changed = body.clone();
+    changed["model"] = serde_json::json!("glm-5.4");
+    let response = client
+        .post(format!("{app}/chat/completions"))
+        .json(&changed)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .headers()
+            .get("x-jev-model-pin")
+            .and_then(|v| v.to_str().ok()),
+        Some("warn")
+    );
+    assert_eq!(response.text().await.unwrap(), chat_sse_body());
     let lines = wait_for_verdicts(&log, 2).await;
     let model_warns = lines
         .iter()
@@ -1926,6 +1946,293 @@ async fn control_requires_the_configured_session_token() {
 }
 
 #[tokio::test]
+async fn deny_log_validates_and_dedups() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.control_token = Some("test-control-token".to_string());
+    let log = verdict_path("deny-log");
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+    let body = serde_json::json!({
+        "session_id": "bridge-session-1",
+        "agent_id": "worker",
+        "tool": "Bash",
+        "rule": "fetch-pipe",
+        "fingerprint": "1f".repeat(32),
+        "argument_bytes": 42,
+    });
+    let url = format!("{app}/jev/deny-log");
+
+    // The route is control-token protected like /jev/control.
+    let missing = client.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+    let wrong = client
+        .post(&url)
+        .header("x-jev-control-token", "not-the-token")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+
+    let post = |fingerprint: &str| {
+        let mut body = body.clone();
+        body["fingerprint"] = serde_json::json!(fingerprint);
+        let client = client.clone();
+        let url = url.clone();
+        async move {
+            client
+                .post(&url)
+                .header("x-jev-control-token", "test-control-token")
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    // Identical posts inside the window collapse to one line; a new
+    // fingerprint is a new line. Both answer 204.
+    assert_eq!(
+        post(&"1f".repeat(32)).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post(&"1f".repeat(32)).await.status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        post(&"2e".repeat(32)).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    // Validation failures are the only non-204 answers.
+    let mut unknown_rule = body.clone();
+    unknown_rule["rule"] = serde_json::json!("not-a-rule");
+    let response = client
+        .post(&url)
+        .header("x-jev-control-token", "test-control-token")
+        .json(&unknown_rule)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let mut short_print = body.clone();
+    short_print["fingerprint"] = serde_json::json!("abc");
+    let response = client
+        .post(&url)
+        .header("x-jev-control-token", "test-control-token")
+        .json(&short_print)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let mut huge = body.clone();
+    huge["argument_bytes"] = serde_json::json!(48 * 1024 * 1024 + 1);
+    let response = client
+        .post(&url)
+        .header("x-jev-control-token", "test-control-token")
+        .json(&huge)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // Argument CONTENT is never accepted: the strict schema rejects it, so
+    // nothing but the fingerprint and length can reach the log.
+    let mut with_argument = body.clone();
+    with_argument["argument"] = serde_json::json!("secret-argument-value");
+    let response = client
+        .post(&url)
+        .header("x-jev-control-token", "test-control-token")
+        .json(&with_argument)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Two fresh lines: the shared fingerprint deduped, the new one logged.
+    let lines = wait_for_verdicts(&log, 2).await;
+    let bridge_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line["hook"] == "bridge")
+        .collect();
+    assert_eq!(bridge_lines.len(), 2, "{lines:?}");
+    for line in &bridge_lines {
+        assert_eq!(line["policy"], "fetch-pipe", "{line}");
+        assert_eq!(line["authorization_source"], "local", "{line}");
+        assert!(
+            !line.to_string().contains("secret-argument-value"),
+            "argument content must never persist: {line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn approval_assist_off_refuses_the_endpoint() {
+    let proxy = spawn_forward_proxy().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
+    settings.verdicts_path = verdict_path("approval-off");
+    let app = serve(settings).await;
+    let client = direct_client();
+    let body = serde_json::json!({
+        "tool": "edit",
+        "operation_class": "write",
+        "targets": ["/home/worker/proj/src/mod.rs"],
+        "scope_roots": ["/home/worker/proj"],
+    });
+    let response = client
+        .post(format!("{app}/jev/approval-assess"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    // Off by default: the endpoint fails closed.
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let text = response.text().await.unwrap();
+    assert_eq!(text, "approval assist is disabled");
+}
+
+#[tokio::test]
+async fn approval_assist_scope_match_never_calls_the_judge() {
+    let proxy = spawn_forward_proxy().await;
+    // The judge endpoint is unreachable in this test: a deterministic
+    // match must never need it.
+    let port = closed_port().await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:1", Mode::Shadow);
+    settings.decisions_url = format!("http://127.0.0.1:{port}/decisions");
+    settings.approval_assist = ApprovalAssist::Assist;
+    settings.approval_assist_scopes = vec![ApprovalAssistScope {
+        root: "/home/worker/proj".to_string(),
+        modes: vec!["write".to_string()],
+    }];
+    let log = verdict_path("approval-scope");
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    let body = serde_json::json!({
+        "tool": "edit",
+        "operation_class": "write",
+        "targets": ["/home/worker/proj/src/a.rs", "/home/worker/proj/README.md"],
+        "scope_roots": ["/home/worker/proj"],
+    });
+    let response = client
+        .post(format!("{app}/jev/approval-assess"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(value["match"], true, "{value}");
+
+    // A delete class never takes the deterministic path, and with the
+    // judge unreachable the answer fails closed with the fallback recorded.
+    let del = serde_json::json!({
+        "tool": "bash",
+        "operation_class": "delete",
+        "targets": ["/home/worker/proj/x"],
+        "scope_roots": ["/home/worker/proj"],
+    });
+    let response = client
+        .post(format!("{app}/jev/approval-assess"))
+        .json(&del)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let lines = wait_for_verdicts(&log, 2).await;
+    let assessed: Vec<_> = lines
+        .iter()
+        .filter(|line| line["checkpoint"] == "approval-assess")
+        .collect();
+    assert_eq!(assessed.len(), 2, "{lines:?}");
+    assert_eq!(assessed[0]["policy"], "scope-match", "{lines:?}");
+    assert_eq!(assessed[0]["authorization_source"], "approval-assist");
+    assert_eq!(assessed[1]["policy"], "jev-assess", "{lines:?}");
+    assert_eq!(assessed[1]["authorization_source"], "jev");
+    assert_eq!(assessed[1]["fallback"], "next-on-unavailable");
+}
+
+#[tokio::test]
+async fn approval_assist_escalates_to_a_typed_boolean_question() {
+    let proxy = spawn_forward_proxy().await;
+    let (decisions, recorded) = spawn_decisions_recording(vec![
+        matched_choice(true, "every target is inside the pinned roots"),
+        matched_choice(false, "a target escapes the configured root"),
+    ])
+    .await;
+    let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:1", Mode::Shadow);
+    settings.decisions_url = format!("{decisions}/decisions");
+    settings.approval_assist = ApprovalAssist::Assist;
+    settings.approval_assist_scopes = vec![ApprovalAssistScope {
+        root: "/home/worker/proj".to_string(),
+        modes: vec!["write".to_string()],
+    }];
+    let log = verdict_path("approval-judge");
+    settings.verdicts_path = log.clone();
+    let app = serve(settings).await;
+    let client = direct_client();
+
+    // Partially out of scope: the deterministic path cannot answer, so the
+    // payload escalates to the judge as one typed boolean question.
+    let body = serde_json::json!({
+        "tool": "edit",
+        "operation_class": "write",
+        "targets": ["/home/worker/proj/src/a.rs", "/etc/app.conf"],
+        "scope_roots": ["/home/worker/proj"],
+    });
+    let response = client
+        .post(format!("{app}/jev/approval-assess"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(value["match"], true, "{value}");
+
+    {
+        let bodies = recorded.lock().await;
+        assert_eq!(bodies.len(), 1, "{bodies:?}");
+        assert_eq!(bodies[0]["state"]["kind"], "approval-assess", "{bodies:?}");
+        assert_eq!(
+            bodies[0]["questions"]["match"]["type"], "choice",
+            "{bodies:?}"
+        );
+        assert_eq!(bodies[0]["state"]["operation_class"], "write", "{bodies:?}");
+        assert_eq!(
+            bodies[0]["state"]["targets"][1], "/etc/app.conf",
+            "{bodies:?}"
+        );
+    }
+
+    // The judge declines the second request: the bridge falls back.
+    let response = client
+        .post(format!("{app}/jev/approval-assess"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(value["match"], false, "{value}");
+
+    let lines = wait_for_verdicts(&log, 2).await;
+    let assessed: Vec<_> = lines
+        .iter()
+        .filter(|line| line["checkpoint"] == "approval-assess")
+        .collect();
+    assert_eq!(assessed.len(), 2, "{lines:?}");
+    assert_eq!(assessed[0]["action"], "allow", "{lines:?}");
+    assert_eq!(assessed[1]["action"], "deny", "{lines:?}");
+}
+
+#[tokio::test]
 async fn safety_block_holds_after_jev_off() {
     let proxy = spawn_forward_proxy().await;
     let mut settings = Settings::for_test(&proxy, "http://127.0.0.1:9", Mode::Shadow);
@@ -2651,6 +2958,10 @@ async fn jev_config_reports_the_tool_flags() {
     assert_eq!(config["enable_consult_tool"], true, "{config}");
     assert_eq!(config["enable_doc_tools"], false, "{config}");
     assert_eq!(config["mode"], "shadow", "{config}");
+    // C3: the approval-assist surface is advertised for bridge reconciliation.
+    assert_eq!(config["approval_assist"], "off", "{config}");
+    assert_eq!(config["approval_assist_scope_roots"], serde_json::json!([]));
+    assert_eq!(config["approval_assist_max_grants"], 8);
 }
 
 #[tokio::test]
@@ -3421,6 +3732,18 @@ fn approved_choice(yes: bool, reason: &str) -> serde_json::Value {
             "approved": {
                 "type": "choice",
                 "choice": if yes { "yes" } else { "no" },
+                "reason": reason
+            }
+        }
+    })
+}
+
+fn matched_choice(yes: bool, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "answers": {
+            "match": {
+                "type": "choice",
+                "choice": if yes { "true" } else { "false" },
                 "reason": reason
             }
         }

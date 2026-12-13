@@ -1,0 +1,144 @@
+{
+  "installed": {
+    "dsh": "0.2.2-rc.5",
+    "dsh_llm_pi_ai": "0.2.2-rc.5",
+    "pi_ai": "1.8.0",
+    "source_sha256": {
+      "dsh-llm-pi-ai/src/context.ts": "54ff0a40f36ea01cc40149e921703e7a221ee503fc6493459c737b4760516d7f",
+      "pi-ai/dist/api/openai-completions.js": "528d9347477e0362545abf35a84a59bb8f5e74d3627011564f77b67f28c12a1c"
+    }
+  },
+  "fixture": {
+    "image": "128x128 deterministic RGB PNG",
+    "image_bytes": 49363,
+    "request": "DSH toPiContext -> pi-ai 1.8.0 openai-completions -> fetch body; no provider call"
+  },
+  "scenarios": {
+    "repeated_2": {
+      "unique_attachments": 1,
+      "dsh_read_image_request_calls": 1,
+      "baseline": {
+        "body_bytes": 133210,
+        "image_occurrences": 2,
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1526,
+        "message_count": 7,
+        "replacement_texts": [],
+        "replacement_text_bytes": 0
+      },
+      "reuse": {
+        "body_bytes": 67369,
+        "image_occurrences": 1,
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 1527,
+        "message_count": 7,
+        "replacement_texts": [
+          "Image from tool call read_2 is byte-identical to the retained image from read_1."
+        ],
+        "replacement_text_bytes": 80
+      },
+      "delta": {
+        "body_bytes_saved": 65841,
+        "percent_of_baseline": 49.43,
+        "image_url_bytes_saved": 65842,
+        "replacement_text_bytes": 80,
+        "non_image_bytes_delta": 1
+      }
+    },
+    "repeated_4": {
+      "unique_attachments": 1,
+      "dsh_read_image_request_calls": 1,
+      "baseline": {
+        "body_bytes": 266274,
+        "image_occurrences": 4,
+        "image_url_bytes": 263368,
+        "image_base64_bytes": 263280,
+        "non_image_bytes": 2906,
+        "message_count": 13,
+        "replacement_texts": [],
+        "replacement_text_bytes": 0
+      },
+      "reuse": {
+        "body_bytes": 68751,
+        "image_occurrences": 1,
+        "image_url_bytes": 65842,
+        "image_base64_bytes": 65820,
+        "non_image_bytes": 2909,
+        "message_count": 13,
+        "replacement_texts": [
+          "Image from tool call read_2 is byte-identical to the retained image from read_1.",
+          "Image from tool call read_3 is byte-identical to the retained image from read_1.",
+          "Image from tool call read_4 is byte-identical to the retained image from read_1."
+        ],
+        "replacement_text_bytes": 240
+      },
+      "delta": {
+        "body_bytes_saved": 197523,
+        "percent_of_baseline": 74.18,
+        "image_url_bytes_saved": 197526,
+        "replacement_text_bytes": 240,
+        "non_image_bytes_delta": 3
+      }
+    },
+    "multi_call_batch": {
+      "baseline": {
+        "body_bytes": 133059,
+        "image_occurrences": 2,
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1375,
+        "message_count": 5,
+        "replacement_texts": [],
+        "replacement_text_bytes": 0
+      },
+      "attempted": {
+        "body_bytes": 133059,
+        "image_occurrences": 2,
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1375,
+        "message_count": 5,
+        "replacement_texts": [],
+        "replacement_text_bytes": 0
+      },
+      "body_byte_identical": true,
+      "fail_closed": true,
+      "reason": "one pi-ai carrier owns both images; no unambiguous per-call owner"
+    },
+    "distinct_bytes": {
+      "baseline": {
+        "body_bytes": 133240,
+        "image_occurrences": 2,
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1556,
+        "message_count": 7,
+        "replacement_texts": [],
+        "replacement_text_bytes": 0
+      },
+      "attempted": {
+        "body_bytes": 133240,
+        "image_occurrences": 2,
+        "image_url_bytes": 131684,
+        "image_base64_bytes": 131640,
+        "non_image_bytes": 1556,
+        "message_count": 7,
+        "replacement_texts": [],
+        "replacement_text_bytes": 0
+      },
+      "body_byte_identical": true,
+      "fail_closed": true,
+      "reason": "decoded request bytes differ"
+    },
+    "image_budget": {
+      "max_request_images": 1,
+      "occurrences": 2,
+      "unique_attachments": 1,
+      "error_code": "IMAGE_OFFLOAD_REQUIRED",
+      "offload_images": 1,
+      "failure_text": "pi-ai request images exceed the route image budget; 1 more oldest occurrence(s) must be offloaded."
+    }
+  }
+}

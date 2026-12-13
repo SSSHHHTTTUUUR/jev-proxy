@@ -1,0 +1,3 @@
+name: Lean
+description: Standard coding agent with unused tool groups removed and a compaction budget that binds on the 1M routes configured here.
+order: 2

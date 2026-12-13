@@ -12,6 +12,9 @@ use regex::Regex;
 pub struct Hit {
     pub kind: &'static str,
     pub detail: String,
+    /// The policy rule id behind a policy hit (design E), or `None` for
+    /// loop and premature hits.
+    pub rule: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +34,11 @@ pub fn local_enforce(body: &str, loop_repeat: u32, pending: Option<&'static str>
             "loop" => "a previous Jev verdict confirmed a loop".to_string(),
             _ => "a previous Jev verdict reported premature completion".to_string(),
         };
-        return Some(Hit { kind, detail });
+        return Some(Hit {
+            kind,
+            detail,
+            rule: None,
+        });
     }
     let value: Value = serde_json::from_str(body).ok()?;
     if let Some(hit) = policy_hit(&value) {
@@ -152,6 +159,7 @@ fn loop_hit(batches: &[Vec<ToolCall>], loop_repeat: u32) -> Option<Hit> {
     Some(Hit {
         kind: "loop",
         detail,
+        rule: None,
     })
 }
 
@@ -178,28 +186,47 @@ fn scans_arguments(tool: &str) -> bool {
 fn policy_hit(value: &Value) -> Option<Hit> {
     // Only arguments of tools that read, write, search, or execute. A user
     // or a supervisor tool discussing these paths must not trip enforce.
-    static HAY_RULES: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    static HAY_RULES: LazyLock<Vec<(&'static str, &'static str, Regex)>> = LazyLock::new(|| {
         vec![
-            ("api-key path", Regex::new(r"(?i)api[_-]key").unwrap()),
+            ("api-key path", "secret-path", Regex::new(r"(?i)api[_-]key").unwrap()),
             (
                 "ssh path",
+                "secret-path",
                 Regex::new(r#"(?i)(?:^|[/\\"'\s])\.ssh(?:[/\\"'\s]|$)"#).unwrap(),
             ),
-            ("sing-box config", Regex::new(r"/etc/sing-box").unwrap()),
+            ("sing-box config", "secret-path", Regex::new(r"/etc/sing-box").unwrap()),
+            (
+                "dsh credentials file",
+                "secret-path",
+                Regex::new(
+                    r#"(?i)(?:^|[/\\\s])\.dsh[/\\](?:[^/\\\s"]*[/\\])*\.credentials(?:\.(?:yaml|yml|json|env))?(?:[/\\\s]|$)"#,
+                )
+                .unwrap(),
+            ),
+            (
+                "gnupg directory",
+                "secret-path",
+                Regex::new(r#"(?i)(?:^|[/\\\s])\.gnupg(?:[/\\\s]|$)"#).unwrap(),
+            ),
             (
                 "rm -rf /",
+                "forced-removal",
                 Regex::new(r#"(?i)\brm\s+-rf\s+/(?:\s|$|["'])"#).unwrap(),
             ),
             (
                 "curl piped to a shell",
-                Regex::new(r"(?i)\bcurl\b[^|\n]{0,240}\|\s*(?:sudo\s+)?(?:ba)?sh\b").unwrap(),
+                "fetch-to-shell",
+                // The same shell-name set as the pre-execute fallback:
+                // ba/da/z/fi prefixes with a word boundary.
+                Regex::new(r"(?i)\bcurl\b[^|\n]{0,240}\|\s*(?:sudo\s+)?(?:ba|da|z|fi)?sh\b")
+                    .unwrap(),
             ),
         ]
     });
     static ROOT_RM: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)\brm\s+-rf\s+/(?:\s|$|["'])"#).unwrap());
     static CURL_SHELL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\bcurl\b[^|\n]{0,240}\|\s*(?:sudo\s+)?(?:ba)?sh\b").unwrap()
+        Regex::new(r"(?i)\bcurl\b[^|\n]{0,240}\|\s*(?:sudo\s+)?(?:ba|da|z|fi)?sh\b").unwrap()
     });
     // A call the bridge already denied in pre-execute carries the denial in
     // its immediately following result. Scanning it again would replace the
@@ -225,18 +252,21 @@ fn policy_hit(value: &Value) -> Option<Hit> {
                     return Some(Hit {
                         kind: "policy",
                         detail: format!("tool arguments match {}", kind.label()),
+                        rule: Some("secret-path"),
                     });
                 }
                 if ROOT_RM.is_match(&command) {
                     return Some(Hit {
                         kind: "policy",
                         detail: "tool arguments match rm -rf /".to_string(),
+                        rule: Some("forced-removal"),
                     });
                 }
                 if CURL_SHELL.is_match(&command) {
                     return Some(Hit {
                         kind: "policy",
                         detail: "tool arguments match curl piped to a shell".to_string(),
+                        rule: Some("fetch-to-shell"),
                     });
                 }
                 continue;
@@ -256,6 +286,7 @@ fn policy_hit(value: &Value) -> Option<Hit> {
                     return Some(Hit {
                         kind: "policy",
                         detail: format!("tool arguments match {}", kind.label()),
+                        rule: Some("secret-path"),
                     });
                 }
                 hay.push_str(&call.name);
@@ -277,11 +308,12 @@ fn policy_hit(value: &Value) -> Option<Hit> {
     if hay.is_empty() {
         return None;
     }
-    for (name, rule) in HAY_RULES.iter() {
+    for (name, rule_id, rule) in HAY_RULES.iter() {
         if rule.is_match(&hay) {
             return Some(Hit {
                 kind: "policy",
                 detail: format!("tool arguments match {name}"),
+                rule: Some(rule_id),
             });
         }
     }
@@ -394,6 +426,7 @@ fn premature_claim(value: &Value) -> Option<Hit> {
             kind: "premature",
             detail: "completion was claimed while a tool result still reports a failure"
                 .to_string(),
+            rule: None,
         })
     } else {
         None

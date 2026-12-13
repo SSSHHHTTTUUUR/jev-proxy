@@ -1,5 +1,14 @@
 # DSH-Jev baseline on marigold
 
+> **Historical note (2026-12-08).** The layout facts below describe the
+> retired NixOS deployment. Checked against the current machine on
+> 2026-12-08, the host now runs the DSH 0.2.2-rc.5 npm layout with the
+> python launcher at `~/.local/bin/dsh-jev` and the runtime tree at
+> `~/.local/lib/dsh-jev`; there is no nix on this host. This document is
+> kept as history — see
+> [dsh-jev-deployment-current.md](dsh-jev-deployment-current.md) for the
+> verified current inventory.
+
 Inventory checked on 2026-12-05 against the running system and the actual launcher. The proxy baseline is `554a408`; the Jev 0.1.0 changes are committed in this repository. The bridge and generator baseline is `c2075ed`; the Jev integration changes are committed in the Nix configuration repository. Use those commits when reproducing this baseline.
 
 | Component | Active artifact | SHA-256 |

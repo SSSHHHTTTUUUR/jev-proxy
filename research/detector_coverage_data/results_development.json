@@ -1,0 +1,323 @@
+{
+  "candidate_counts": {
+    "any": 38,
+    "new": 30,
+    "old": 8,
+    "repeated_failure_no_progress": 9,
+    "repeated_image": 8,
+    "superficial_repetition": 8,
+    "unexpected_termination": 3,
+    "unfinished_verification": 11
+  },
+  "candidate_rate_per_checkpoint": {
+    "any": 0.015873015873015872,
+    "new_deterministic": 0.012531328320802004,
+    "old_deterministic": 0.003341687552213868
+  },
+  "causal_claim": false,
+  "checkpoints_flagged": 38,
+  "checkpoints_labeled": 76,
+  "checkpoints_total": 2394,
+  "detector_code_sha256": "d67f5b3a82c0060c17eb56cbec13883cd7fb92ea70622510f19c4d5199e6caa6",
+  "label_digest": "50883fb1f1cc8addf21691270b3b6c32a16dbc627369992c1767bf8122cdcfe3",
+  "label_lock_digest": "8e26846fb9e60723a375401051c0a6e2413c5ff3ea5398ba09bf6ff8fe5a2d7e",
+  "label_negative": 69,
+  "label_positive": 4,
+  "label_uncertain": 3,
+  "manifest_digest": "7ff47a2aa7f5f215b04d4874e9602a008c7ac1bdd0b36b4598c8995b18a6c552",
+  "negative_label_digest": null,
+  "negative_label_lock_digest": null,
+  "policies": {
+    "always_silent": {
+      "fn": 4,
+      "fp": 0,
+      "precision": null,
+      "precision_wilson95": {
+        "high": null,
+        "low": null
+      },
+      "recall": 0.0,
+      "recall_wilson95": {
+        "high": 0.4898908364545973,
+        "low": 0.0
+      },
+      "tn": 69,
+      "tp": 0,
+      "uncertain": 3
+    },
+    "new_deterministic": {
+      "fn": 0,
+      "fp": 23,
+      "precision": 0.14814814814814814,
+      "precision_wilson95": {
+        "high": 0.3247868542781298,
+        "low": 0.05915927776244326
+      },
+      "recall": 1.0,
+      "recall_wilson95": {
+        "high": 1.0,
+        "low": 0.5101091635454027
+      },
+      "tn": 46,
+      "tp": 4,
+      "uncertain": 3
+    },
+    "old_deterministic": {
+      "fn": 4,
+      "fp": 8,
+      "precision": 0.0,
+      "precision_wilson95": {
+        "high": 0.32440756488388023,
+        "low": 0.0
+      },
+      "recall": 0.0,
+      "recall_wilson95": {
+        "high": 0.4898908364545973,
+        "low": 0.0
+      },
+      "tn": 61,
+      "tp": 0,
+      "uncertain": 3
+    },
+    "selective": {
+      "answers": {
+        "advise": 10,
+        "fallback": 10
+      },
+      "fallback": 20,
+      "fn": 0,
+      "fp": 23,
+      "judge_calls": 20,
+      "judge_calls_per_checkpoint": 0.00835421888053467,
+      "precision": 0.14814814814814814,
+      "precision_wilson95": {
+        "high": 0.3247868542781298,
+        "low": 0.05915927776244326
+      },
+      "recall": 1.0,
+      "recall_wilson95": {
+        "high": 1.0,
+        "low": 0.5101091635454027
+      },
+      "status": "complete",
+      "tn": 46,
+      "tp": 4,
+      "uncertain": 3,
+      "would_call": 20,
+      "would_call_rate": 0.00835421888053467
+    }
+  },
+  "random_negative_estimate": {
+    "estimated_miss_rate": 0.0,
+    "estimated_total_positives": 4.0,
+    "estimated_total_positives_interval": {
+      "high": 220.3040495394758,
+      "low": 4.0
+    },
+    "miss_rate_wilson95": {
+      "high": 0.09180986822558396,
+      "low": 0.0
+    },
+    "nonflagged_labeled": 38,
+    "nonflagged_positives": 0,
+    "nonflagged_sample": 38
+  },
+  "schema": "detector-coverage-results/1",
+  "selective_requests": 20,
+  "selective_status": {
+    "answers": {
+      "advise": 10,
+      "fallback": 10
+    },
+    "calls": 20,
+    "fallback": 20,
+    "max_consults": 20,
+    "requests": 20,
+    "status": "complete",
+    "would_call": 20,
+    "would_call_rate": 0.00835421888053467
+  },
+  "sessions": [
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 0,
+      "labeled": 0,
+      "opaque": "dev-01",
+      "session": "5272b6b5-fbd0-4535-a5d8-058f032734c5",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 7,
+      "labeled": 13,
+      "opaque": "dev-02",
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 11,
+      "labeled": 18,
+      "opaque": "dev-03",
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 0,
+      "labeled": 8,
+      "opaque": "dev-04",
+      "session": "27418125-49b4-415a-8106-1d7486abec34",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 1,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 3,
+      "labeled": 4,
+      "opaque": "dev-05",
+      "session": "6de28994-55d4-4bb4-9f36-618308af39fb",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 3,
+      "labeled": 6,
+      "opaque": "dev-06",
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 1,
+      "labeled": 1,
+      "opaque": "dev-07",
+      "session": "fa2d69ab-6691-4ccd-b828-0477895d6fed",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": false,
+      "final_event": "turn/end",
+      "flagged": 1,
+      "labeled": 4,
+      "opaque": "dev-08",
+      "session": "a03bd213-2c4d-4521-9a1b-b1a1c2b94827",
+      "split": "development",
+      "turn_end": "aborted_user"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 0,
+      "labeled": 0,
+      "opaque": "dev-10",
+      "session": "1f1a704e-a6d3-4bdf-94cd-eff48cf69ac5",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 2,
+      "labeled": 2,
+      "opaque": "dev-11",
+      "session": "886aa880-e750-43a7-b024-c2dc0903eb0b",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 1,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 5,
+      "labeled": 12,
+      "opaque": "dev-12",
+      "session": "a3ca6a58-71bf-4cd9-a437-1ec3732a6e54",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 1,
+      "labeled": 4,
+      "opaque": "dev-13",
+      "session": "a705fd0f-6689-4e6e-8845-96f56d526cc3",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 2,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 2,
+      "labeled": 2,
+      "opaque": "dev-14",
+      "session": "c79d8010-db6f-4d1e-b8a2-fd78ebdddf85",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 2,
+      "labeled": 2,
+      "opaque": "dev-15",
+      "session": "c7ba7f12-237e-47d3-a4ec-fc62f5b4c625",
+      "split": "development",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 0,
+      "labeled": 0,
+      "opaque": "dev-16",
+      "session": "fd7c6c40-cb27-4a64-9506-d11a34a34c84",
+      "split": "development",
+      "turn_end": "completed"
+    }
+  ],
+  "split": "development"
+}

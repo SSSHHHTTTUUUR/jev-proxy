@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 
-use crate::config::{Mode, ModelPin, Settings, TuiField, TuiNotice};
+use crate::config::{ApprovalAssist, Mode, ModelPin, Settings, TuiField, TuiNotice};
 use crate::egress::Egress;
 use crate::enforce::local_enforce;
 use crate::judge::{self, AdvisoryGate, EffectiveAction, Verdict};
@@ -136,6 +136,12 @@ struct Inner {
     model_notify: Notify,
     /// Worker models that already emitted a visual pin warning this session.
     pin_warned: Mutex<std::collections::HashSet<String>>,
+    /// Last requested model that logged a pin warn (design E): identical
+    /// repeats stay silent while the model stays the same.
+    last_pin_warn: Mutex<Option<String>>,
+    /// Bridge deny-log dedup (design A5): (session, agent, rule,
+    /// fingerprint) -> ts_ms of the last accepted line.
+    deny_log_seen: Mutex<std::collections::HashMap<DenyLogKey, u64>>,
     /// Last `x-opencode-session` seen on a worker request, and the ID used
     /// before the first worker turn reaches the proxy.
     worker_session: Mutex<Option<String>>,
@@ -144,6 +150,11 @@ struct Inner {
     session_id: String,
     agent_id: String,
 }
+
+/// Dedup identity of a bridge deny-log line (design A5). The argument
+/// itself is never stored: only the sha-256 fingerprint and byte length
+/// the bridge computed.
+type DenyLogKey = (String, String, String, String);
 
 #[derive(Debug, Clone, Default)]
 struct RequestMeta {
@@ -207,6 +218,8 @@ impl ProxyApp {
                 model_ready: AtomicBool::new(false),
                 model_notify: Notify::new(),
                 pin_warned: Mutex::new(std::collections::HashSet::new()),
+                last_pin_warn: Mutex::new(None),
+                deny_log_seen: Mutex::new(std::collections::HashMap::new()),
                 worker_session: Mutex::new(None),
                 fallback_session,
                 session_id,
@@ -236,6 +249,8 @@ impl ProxyApp {
             .route("/jev/post-execute", post(jev_post_execute))
             .route("/jev/control", post(jev_control))
             .route("/jev/release", post(jev_release))
+            .route("/jev/deny-log", post(jev_deny_log))
+            .route("/jev/approval-assess", post(jev_approval_assess))
             .fallback(proxy)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
             .with_state(Sessions {
@@ -366,6 +381,11 @@ async fn proxy(app: ProxyApp, req: Request<Body>) -> axum::response::Response {
                 reason: &detail,
                 target: "",
                 tool: &tool,
+                // A policy hit names its rule (design E); loop and
+                // premature hits carry no policy field.
+                policy: hit.rule,
+                authorization_source: hit.rule.map(|_| "local"),
+                fallback: None,
             });
             let text_reason = format!("{}: {}", hit.kind, detail);
             let notice = Notice {
@@ -587,6 +607,9 @@ fn spawn_judge(
             reason,
             target: "",
             tool: &tool,
+            policy: None,
+            authorization_source: None,
+            fallback: None,
         });
         if let Some(tx) = badge_tx {
             let notice = applied.and_then(|action| notice_for(&inner.settings, &verdict, action));
@@ -841,26 +864,41 @@ fn reject_unpinned_model(
     let message = format!(
         "worker model '{model}' is not the pinned checkpoint (expected substring '{expected}'; a :latest alias is never accepted). The dsh-jev route is opencode-go deepseek-v4.1-flash"
     );
-    eprintln!("jev-proxy: {message}");
+    // The warn used to fire once per worker request (256 identical lines in
+    // one morning). Log the first warn per scope and stay silent while the
+    // requested model stays the same; a change in the effective model logs
+    // again. The one-shot response header below is unchanged.
+    let fresh = {
+        let mut last = lock(&app.inner.last_pin_warn);
+        let fresh = last.as_deref() != Some(model.as_str());
+        if fresh {
+            *last = Some(model.clone());
+        }
+        fresh
+    };
     let action = match app.inner.settings.enforce_pinned_model {
         ModelPin::Block => "block",
         _ => "warn",
     };
-    log_hook(
-        app,
-        "turn",
-        "model",
-        "local",
-        "unpinned-model",
-        action,
-        "local",
-        &message,
-        &model,
-        "",
-        0.0,
-        0.0,
-        0.0,
-    );
+    if fresh {
+        eprintln!("jev-proxy: {message}");
+        log_hook(
+            app,
+            "turn",
+            "model",
+            "local",
+            "unpinned-model",
+            action,
+            "local",
+            &message,
+            &model,
+            "",
+            0.0,
+            0.0,
+            0.0,
+            VerdictFields::default(),
+        );
+    }
     if app.inner.settings.enforce_pinned_model == ModelPin::Block {
         return Err(Box::new(plain(StatusCode::CONFLICT, &message)));
     }
@@ -1007,6 +1045,9 @@ impl Inner {
             requested_model,
             upstream_model,
             reasoning_effort,
+            policy: record.policy,
+            authorization_source: record.authorization_source,
+            fallback: record.fallback,
         };
         let Ok(text) = serde_json::to_string(&line) else {
             return;
@@ -1036,6 +1077,10 @@ struct VerdictLog<'a> {
     reason: &'a str,
     target: &'a str,
     tool: &'a str,
+    /// Structured fields (design E), written only when present.
+    policy: Option<&'a str>,
+    authorization_source: Option<&'a str>,
+    fallback: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -1072,6 +1117,17 @@ struct LogLine<'a> {
     requested_model: String,
     upstream_model: String,
     reasoning_effort: String,
+    /// Rule id of the deny (design E): fetch-to-shell, secret-path,
+    /// forced-removal, env-print, history-rewrite, nixos-rebuild,
+    /// staged-lock, scope-match, jev-assess. Serialized only when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'a str>,
+    /// local | config | jev | approval-assist. Serialized only when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization_source: Option<&'a str>,
+    /// What happened on unavailability (e.g. next-on-unavailable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<&'a str>,
 }
 
 async fn jev_config(app: ProxyApp) -> impl IntoResponse {
@@ -1081,6 +1137,15 @@ async fn jev_config(app: ProxyApp) -> impl IntoResponse {
         "per_turn_judge": app.inner.settings.per_turn_judge,
         "enable_consult_tool": app.inner.settings.enable_consult_tool,
         "enable_doc_tools": app.inner.settings.enable_doc_tools,
+        "approval_assist": app.inner.settings.approval_assist.to_string(),
+        "approval_assist_scope_roots": app
+            .inner
+            .settings
+            .approval_assist_scopes
+            .iter()
+            .map(|scope| scope.root.clone())
+            .collect::<Vec<_>>(),
+        "approval_assist_max_grants": app.inner.settings.approval_assist_max_grants,
     }))
 }
 
@@ -1135,6 +1200,17 @@ async fn jev_pre_execute(app: ProxyApp, Json(req): Json<PreBody>) -> impl IntoRe
         0.0,
         0.0,
         0.0,
+        VerdictFields {
+            policy: gate.policy,
+            // Deterministic policy denies are local; the staged write lock
+            // comes from the config's workflow mode.
+            authorization_source: Some(match gate.policy {
+                Some("staged-lock") => "config",
+                Some(_) => "local",
+                None => "local",
+            }),
+            fallback: None,
+        },
     );
     Json(json!({
         "action": gate.action,
@@ -1228,6 +1304,7 @@ async fn jev_triage(app: ProxyApp, Json(req): Json<TriageBody>) -> axum::respons
         0.0,
         0.0,
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({
         "classification": classification,
@@ -1326,6 +1403,7 @@ async fn jev_course_check(
         0.0,
         if aligned { 0.0 } else { 1.0 },
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({
         "aligned": aligned,
@@ -1387,6 +1465,7 @@ async fn jev_reaim(app: ProxyApp, Json(req): Json<ReaimBody>) -> axum::response:
         0.0,
         0.0,
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({
         "ok": true,
@@ -1476,6 +1555,7 @@ async fn jev_consult(app: ProxyApp, Json(req): Json<ConsultBody>) -> axum::respo
         0.0,
         0.0,
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({
         "kind": kind,
@@ -1567,6 +1647,7 @@ async fn doc_review(
         0.0,
         0.0,
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({
         "verdict": verdict,
@@ -1678,6 +1759,7 @@ async fn jev_requirements(
         0.0,
         0.0,
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({"approved": approved, "feedback": feedback, "stage": stage})).into_response()
 }
@@ -1764,6 +1846,7 @@ async fn jev_plan(app: ProxyApp, Json(req): Json<PlanBody>) -> axum::response::R
         0.0,
         0.0,
         0.0,
+        VerdictFields::default(),
     );
     Json(json!({"approved": approved, "feedback": feedback, "stage": stage})).into_response()
 }
@@ -1812,13 +1895,37 @@ async fn jev_post_execute(app: ProxyApp, Json(req): Json<PostExecBody>) -> impl 
     if let Some(steer) = &update.steer {
         if update.advisory {
             log_hook(
-                &app, "workflow", "course", "advise", "none", "advisory", "local", steer, "",
-                &req.tool, 0.0, 0.0, 0.0,
+                &app,
+                "workflow",
+                "course",
+                "advise",
+                "none",
+                "advisory",
+                "local",
+                steer,
+                "",
+                &req.tool,
+                0.0,
+                0.0,
+                0.0,
+                VerdictFields::default(),
             );
         } else {
             log_hook(
-                &app, "workflow", "course", "stop", "drift", "enforce", "local", steer, "",
-                &req.tool, 0.0, 1.0, 0.0,
+                &app,
+                "workflow",
+                "course",
+                "stop",
+                "drift",
+                "enforce",
+                "local",
+                steer,
+                "",
+                &req.tool,
+                0.0,
+                1.0,
+                0.0,
+                VerdictFields::default(),
             );
         }
     }
@@ -1920,6 +2027,342 @@ async fn jev_release(State(sessions): State<Sessions>, app: ProxyApp) -> axum::r
     Json(json!({"released": true, "reason": "idle"})).into_response()
 }
 
+/// Bridge-local deny audit trail (design A5). The bridge posts the rule it
+/// denied under and an argument FINGERPRINT — never the argument itself;
+/// `deny_unknown_fields` means argument content is neither accepted nor
+/// persisted. The proxy appends one verdicts line; identical
+/// (scope, rule, fingerprint) posts inside a 60-second window are dropped
+/// by a small bounded map. The response is 204 regardless of logging
+/// success, so a logging failure never affects the bridge. Only failed
+/// validation answers 400.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DenyLogBody {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    agent_id: String,
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    rule: String,
+    /// Hex sha-256 of the raw argument, computed bridge-side.
+    #[serde(default)]
+    fingerprint: String,
+    /// Byte length of the raw argument.
+    #[serde(default)]
+    argument_bytes: u64,
+}
+
+/// The rule ids the deny-log accepts, covering both the design-E Rust ids
+/// and the bridge's own rule names.
+const DENY_LOG_RULES: [&str; 14] = [
+    "fetch-to-shell",
+    "fetch-pipe",
+    "secret-path",
+    "fs-secret",
+    "env-print",
+    "secret-env",
+    "forced-removal",
+    "rm",
+    "history-rewrite",
+    "force-push",
+    "nixos-rebuild",
+    "staged-lock",
+    "scope-match",
+    "jev-assess",
+];
+
+fn bounded_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn validate_deny_log(req: &DenyLogBody) -> Result<(), &'static str> {
+    if !bounded_id(&req.session_id) {
+        return Err("invalid session id");
+    }
+    if !req.agent_id.is_empty() && !bounded_id(&req.agent_id) {
+        return Err("invalid agent id");
+    }
+    if !bounded_id(&req.tool) {
+        return Err("invalid tool name");
+    }
+    if !DENY_LOG_RULES.contains(&req.rule.as_str()) {
+        return Err("unknown deny rule name");
+    }
+    let fingerprint = req.fingerprint.to_ascii_lowercase();
+    if fingerprint.len() != 64 || !fingerprint.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("fingerprint must be 64 hex characters (sha-256)");
+    }
+    if req.argument_bytes > crate::MAX_BODY as u64 {
+        return Err("argument_bytes exceeds the request bound");
+    }
+    Ok(())
+}
+
+async fn jev_deny_log(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Json(req): Json<DenyLogBody>,
+) -> axum::response::Response {
+    if let Some(expected) = &app.inner.settings.control_token {
+        if !control_authorized(&headers, expected) {
+            return (
+                StatusCode::FORBIDDEN,
+                "missing or invalid x-jev-control-token",
+            )
+                .into_response();
+        }
+    }
+    if let Err(reason) = validate_deny_log(&req) {
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let fingerprint = req.fingerprint.to_ascii_lowercase();
+    let key: DenyLogKey = (
+        req.session_id.clone(),
+        req.agent_id.clone(),
+        req.rule.clone(),
+        fingerprint.clone(),
+    );
+    let fresh = {
+        let mut seen = lock(&app.inner.deny_log_seen);
+        if seen.len() >= 256 {
+            // Bounded: drop expired entries first, then start over if the
+            // window is still saturated.
+            seen.retain(|_, seen_at| now.saturating_sub(*seen_at) < 60_000);
+            if seen.len() >= 256 {
+                seen.clear();
+            }
+        }
+        let fresh = seen
+            .get(&key)
+            .is_none_or(|seen_at| now.saturating_sub(*seen_at) >= 60_000);
+        if fresh {
+            seen.insert(key, now);
+        }
+        fresh
+    };
+    if fresh {
+        let detail = format!(
+            "bridge local deny: rule {} on tool {} (argument fingerprint {fingerprint}, {} bytes)",
+            req.rule, req.tool, req.argument_bytes
+        );
+        log_hook(
+            &app,
+            "bridge",
+            "local-deny",
+            "deny",
+            "safety",
+            "deny",
+            "local",
+            &detail,
+            "",
+            &req.tool,
+            0.0,
+            0.0,
+            0.0,
+            VerdictFields {
+                policy: Some(&req.rule),
+                authorization_source: Some("local"),
+                fallback: None,
+            },
+        );
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `/jev/approval-assess` (design C3): the bridge's sanitized escalation
+/// payload. Deterministic first: a write whose every resolved target falls
+/// under a configured scope root matches without the judge. Everything
+/// else (partially in scope, or a delete/exec class) goes to the judge as
+/// one typed boolean question on the existing Decisions transport under
+/// the existing single deadline. Responds `{"match": true|false}` or 503.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalAssessBody {
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    operation_class: String,
+    #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    scope_roots: Vec<String>,
+}
+
+fn validate_approval_assess(req: &ApprovalAssessBody) -> Result<(), &'static str> {
+    if !bounded_id(&req.tool) {
+        return Err("invalid tool name");
+    }
+    if !matches!(req.operation_class.as_str(), "write" | "delete" | "exec") {
+        return Err("operation_class must be write, delete, or exec");
+    }
+    if req.targets.is_empty() || req.targets.len() > 16 {
+        return Err("resolved target paths must list 1 to 16 entries");
+    }
+    if req
+        .targets
+        .iter()
+        .any(|path| path.is_empty() || path.len() > 4096)
+    {
+        return Err("resolved target paths must be non-empty and bounded");
+    }
+    if req.scope_roots.len() > 8 {
+        return Err("scope roots accept at most 8 entries");
+    }
+    if req
+        .scope_roots
+        .iter()
+        .any(|root| root.is_empty() || root.len() > 4096)
+    {
+        return Err("scope roots must be non-empty and bounded");
+    }
+    Ok(())
+}
+
+async fn jev_approval_assess(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Json(req): Json<ApprovalAssessBody>,
+) -> axum::response::Response {
+    if let Some(expected) = &app.inner.settings.control_token {
+        if !control_authorized(&headers, expected) {
+            return (
+                StatusCode::FORBIDDEN,
+                "missing or invalid x-jev-control-token",
+            )
+                .into_response();
+        }
+    }
+    if app.inner.settings.approval_assist != ApprovalAssist::Assist {
+        return (StatusCode::FORBIDDEN, "approval assist is disabled").into_response();
+    }
+    if let Err(reason) = validate_approval_assess(&req) {
+        return (StatusCode::BAD_REQUEST, reason).into_response();
+    }
+    let scope_match = req.operation_class == "write"
+        && req.targets.iter().all(|target| {
+            app.inner
+                .settings
+                .approval_assist_scopes
+                .iter()
+                .any(|scope| policy::path_is_under(target, &scope.root))
+        });
+    if scope_match {
+        let detail = format!(
+            "scope match: every write target of {} is under a configured approval-assist root",
+            req.tool
+        );
+        log_hook(
+            &app,
+            "approval-assist",
+            "approval-assess",
+            "match",
+            "safety",
+            "allow",
+            "approval-assist",
+            &detail,
+            "",
+            &req.tool,
+            0.0,
+            0.0,
+            0.0,
+            VerdictFields {
+                policy: Some("scope-match"),
+                authorization_source: Some("approval-assist"),
+                fallback: None,
+            },
+        );
+        return Json(json!({"match": true})).into_response();
+    }
+    let pinned_goal = lock(&app.inner.state).workflow.pinned_prompt.clone();
+    let assessed = judge::ask_approval_assess(
+        &app.inner.egress,
+        &app.inner.settings,
+        &judge::ApprovalAssess {
+            tool: &req.tool,
+            operation_class: &req.operation_class,
+            targets: &req.targets,
+            scope_roots: &req.scope_roots,
+            pinned_goal: &pinned_goal,
+        },
+    )
+    .await;
+    match assessed {
+        Ok((matched, provider_reason)) => {
+            let (raw_action, action) = if matched {
+                ("match", "allow")
+            } else {
+                ("no-match", "deny")
+            };
+            // The provider reason is logged only when the provider sent
+            // one; never invented.
+            let detail = provider_reason.as_deref().unwrap_or(if matched {
+                "jev matched the approval request; the bridge may register the resolved roots"
+            } else {
+                "jev declined the approval request; the bridge falls back to the next approval path"
+            });
+            log_hook(
+                &app,
+                "approval-assist",
+                "approval-assess",
+                raw_action,
+                "safety",
+                action,
+                "jev",
+                detail,
+                "",
+                &req.tool,
+                0.0,
+                0.0,
+                0.0,
+                VerdictFields {
+                    policy: Some("jev-assess"),
+                    authorization_source: Some("jev"),
+                    fallback: None,
+                },
+            );
+            Json(json!({"match": matched})).into_response()
+        }
+        Err(err) => {
+            let detail = format!("approval-assess unavailable ({err})");
+            log_hook(
+                &app,
+                "approval-assist",
+                "approval-assess",
+                "unavailable",
+                "safety",
+                "deny",
+                "jev",
+                &detail,
+                "",
+                &req.tool,
+                0.0,
+                0.0,
+                0.0,
+                VerdictFields {
+                    policy: Some("jev-assess"),
+                    authorization_source: Some("jev"),
+                    fallback: Some("next-on-unavailable"),
+                },
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "approval-assess judge unavailable",
+            )
+                .into_response()
+        }
+    }
+}
+
 /// Constant-time-ish comparison for the local control token. The proxy is
 /// loopback-only, but keeping the comparison length-blind avoids leaking the
 /// token prefix through timing.
@@ -1954,6 +2397,15 @@ fn token_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Optional structured verdict fields (design E), serialized only when
+/// present so existing readers keep working and no null-filling appears.
+#[derive(Default)]
+struct VerdictFields<'a> {
+    policy: Option<&'a str>,
+    authorization_source: Option<&'a str>,
+    fallback: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn log_hook(
     app: &ProxyApp,
@@ -1969,6 +2421,7 @@ fn log_hook(
     loop_n: f64,
     drift_n: f64,
     premature_n: f64,
+    fields: VerdictFields<'_>,
 ) {
     let signals = Vec::new();
     let tools = if tool.is_empty() {
@@ -1994,6 +2447,9 @@ fn log_hook(
         reason,
         target,
         tool,
+        policy: fields.policy,
+        authorization_source: fields.authorization_source,
+        fallback: fields.fallback,
     });
 }
 

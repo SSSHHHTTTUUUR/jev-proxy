@@ -1,0 +1,227 @@
+# The `lean` agent preset: `standard` minus tool groups this machine does not
+# use, plus a context budget that binds on the 1M-token routes configured here.
+#
+# Upstream source: the `preset-standard` row's `config.plugins` in
+# @deepseek-ai/dsh-web-app/presets/standard.patch.yml (kernel dsh-web-app
+# 0.2.2-rc.1; dsh-tui loads that file from the web-app bundle). This is a copy,
+# not an overlay — re-diff after a bundle update.
+#
+# dsh 0.2.2-rc.1 does not scan ~/.dsh/.agent-presets. dsh-jev inlines this
+# list as `config.plugins` of a `@deepseek-ai/dsh-agent-preset` row whose
+# `config.id` is `lean` (display fields come from preset.yml).
+#
+# Persona matches upstream. dsh-persona 0.2.2-rc.1 takes `prefix` / `suffix`
+# (`prefix` is required). A `text` override is not in the schema, and a rigid
+# token-discipline paragraph does not belong in the persona: judgment lives in
+# ~/.claude/CLAUDE.md, which harness.nix links to ~/.dsh/AGENTS.md.
+#
+# Every deviation from that plugins list:
+#
+#   1. compaction-basic is configured. Stock has no config: thresholdRatio 0.8,
+#      retainRatio 0.16, maxTokens follows headroomTokens (65536). A 1M window
+#      makes 0.8 (~800k) never fire. The trigger is
+#      floor(min(W × ratio, W − output − headroom)); headroom stays at the
+#      stock 65536, so on these windows the ratio is what binds unless the
+#      routed output cap consumes the window. Top-level 0.5 / 0.15 covers any
+#      route with no exact policy. maxTokens 16384 is the summarizer output
+#      cap: 8192 truncates a long checkpoint, and the stock headroom-sized cap
+#      spends the summary budget on the summary itself.
+#   2. modelPolicies name only routes that exist on this machine. Openrouter
+#      and deepseek-official flash routes use ratio 0.08 and retainTokens
+#      24000. OpenCode Go deepseek-v4.1-flash and deepseek-v4-pro use 0.18 on
+#      the catalog 1000000 window (~180k) with retainTokens 40000, so those
+#      routes do not fall through to the top-level 0.5. dsh-jev selects the
+#      opencode-go flash id (image input). The openrouter 1017 row stays at
+#      0.172 of its 1048576 window. Other catalog models keep the top-level
+#      ratio.
+#   3. tool-result-pruner 16000/8000/4000 chars (stock 8192/4096/1024).
+#   4. Dropped rows, and why:
+#      tool-pwsh — upstream already disables it when platform !== win32.
+#      tool-schedule — four schedule tools plus an authorization section;
+#        this preset does not manage host schedules.
+#      command-goal / tool-goal.
+#      delegation group — tool-subagent-control, tool-subagent,
+#        tool-subagent-fork, workflow-ptc, tool-workflow.
+#      present.
+#      tool-plugin-manager — upstream mounts it when profileContext exists;
+#        this preset does not let the model change the bundle.
+#      tool-plugin-market — disabled upstream.
+#      Switch to `standard` when a task needs delegation, goals, or schedules.
+#
+# The realm/group structure is load-bearing and copied verbatim: a service row
+# must sit in a group with an `isolate` realm, or it publishes into the
+# process-global root realm and the mount is rejected.
+
+# ── identity ────────────────────────────────────────────────────────────────
+
+- id: persona
+  name: '@deepseek-ai/dsh-persona'
+  config:
+    prefix: You are a coding agent powered by the {{model}} model.
+
+- id: agent-instructions
+  name: '@deepseek-ai/dsh-agent-instructions'
+  config:
+    maxBytes: 65536
+
+- id: time-context
+  name: '@deepseek-ai/dsh-time-context'
+
+# ── shell ───────────────────────────────────────────────────────────────────
+
+- id: tool-bash
+  name: '@deepseek-ai/dsh-tool-bash'
+
+# ── filesystem ──────────────────────────────────────────────────────────────
+
+- id: tool-fs
+  name: '@deepseek-ai/dsh-tool-fs'
+  config:
+    # Set false to drop the apply_patch tool beside edit. Copied from upstream.
+    applyPatch: false
+
+- id: tool-fs-search
+  name: '@deepseek-ai/dsh-tool-fs-search'
+  config:
+    sampleOverCapGlobResults: false
+
+# ── background jobs ────────────────────────────────────────────────────────
+
+# Kept despite zero recorded calls: `bash`'s `run_in_background` parameter
+# needs job_output/job_kill to collect the result.
+- id: tool-jobs
+  name: '@deepseek-ai/dsh-tool-jobs'
+
+# ── skills ──────────────────────────────────────────────────────────────────
+
+- id: skill-filesystem
+  name: '@deepseek-ai/dsh-skill-filesystem'
+
+- id: tool-skill
+  name: '@deepseek-ai/dsh-tool-skill'
+
+# ── plan mode ───────────────────────────────────────────────────────────────
+
+# Plan state is per-agent, so the entry-local realm is the correct lifetime;
+# the section text is only in the prompt while plan mode is active.
+# Section prose is the upstream `standard` text.
+- id: planning
+  name: cordis:group
+  group: true
+  isolate:
+    planMode: true
+  config:
+    - id: plan-mode
+      name: '@deepseek-ai/dsh-plan-mode'
+      config:
+        section: |
+              You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+              Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+              The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+              Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+              Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+              When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+
+# ── compaction ──────────────────────────────────────────────────────────────
+
+# The pruner must share this realm: `compaction-basic` reads `toolResultPrune`
+# through `ctx.get`. `tokenMeter` deliberately stays host-plane.
+- id: compaction
+  name: cordis:group
+  group: true
+  isolate:
+    compaction: true
+    toolResultPruner: true
+  config:
+    # Threshold is a fraction of the routed model's advertised window — no
+    # absolute form — hence per-route values below. Top-level stays
+    # window-relative (retainRatio, not retainTokens) so a smaller model cannot
+    # resolve to retain >= threshold (a hard error for that target).
+    - id: compaction-basic
+      name: '@deepseek-ai/dsh-compaction-basic'
+      config:
+        thresholdRatio: 0.5
+        retainRatio: 0.15
+        maxTokens: 16384
+        modelPolicies:
+          - provider: openrouter
+            model: deepseek/deepseek-v4.1-flash
+            thresholdRatio: 0.08
+            retainTokens: 24000
+            maxTokens: 16384
+          - provider: openrouter
+            model: qwen/qwen3.8-flash
+            thresholdRatio: 0.08
+            retainTokens: 24000
+            maxTokens: 16384
+          - provider: openrouter
+            model: z-ai/glm-5.3-flash
+            thresholdRatio: 0.08
+            retainTokens: 24000
+            maxTokens: 16384
+          # Not in the generated pi-ai catalog. The profile row sets
+          # contextWindow 1048576. 0.172 × 1048576 is about 180k, matching
+          # the 1M opencode-go flash row below, so this route does not fall
+          # through to the top-level 0.5.
+          - provider: openrouter
+            model: deepseek/deepseek-v4.1-flash-1017
+            thresholdRatio: 0.172
+            retainTokens: 40000
+            maxTokens: 16384
+          - provider: deepseek-official
+            model: deepseek-flash
+            thresholdRatio: 0.08
+            retainTokens: 24000
+            maxTokens: 16384
+          - provider: deepseek-official
+            model: deepseek-v4-pro
+            thresholdRatio: 0.08
+            retainTokens: 24000
+            maxTokens: 16384
+          # pi-ai opencode-go catalog, contextWindow 1000000. 0.18 × 1_000_000
+          # is 180_000. dsh-jev points this provider at the local proxy.
+          # deepseek-v4.1-flash is the catalog id that declares image input.
+          - provider: opencode-go
+            model: deepseek-v4.1-flash
+            thresholdRatio: 0.18
+            retainTokens: 40000
+            maxTokens: 16384
+          - provider: opencode-go
+            model: deepseek-v4-pro
+            thresholdRatio: 0.18
+            retainTokens: 40000
+            maxTokens: 16384
+
+    - id: command-compact
+      name: '@deepseek-ai/dsh-command-compact'
+
+    # Head+tail pruning of oversized tool results, before the compactor runs.
+    # Relaxed past the shipped 8192/4096/1024 so an image read and the tail
+    # of a build log both survive.
+    - id: tool-result-pruner
+      name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+      config:
+        thresholdChars: 16000
+        headChars: 8000
+        tailChars: 4000
+
+# ── remaining model-facing rows ─────────────────────────────────────────────
+
+- id: tool-ask-user
+  name: '@deepseek-ai/dsh-tool-ask-user'
+
+- id: tool-todo
+  name: '@deepseek-ai/dsh-tool-todo'
+  config:
+    allowParallelInProgress: true
+
+- id: tool-web
+  name: '@deepseek-ai/dsh-tool-web'
+  config:
+    fetch: true
+    searchTimeoutMs: 60000

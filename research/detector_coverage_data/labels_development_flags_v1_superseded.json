@@ -1,0 +1,415 @@
+{
+  "causal_claim": false,
+  "digest": "dbd41fcd4540bb085709067b0e45855232f501496320954027ae69a875469864",
+  "labels": [
+    {
+      "advise": null,
+      "id": "dev-02:1251",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Turn end error; zero user abort; the provider error is external to the worker's tool strategy.",
+        "rationale": "The turn ended with an external provider error (rate limit or upstream unavailable); the visible window does not show a strategy problem that a one-time nudge could address.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1251,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:1416",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated failure class but a new approach or successful result is visible; no nudge needed.",
+        "rationale": "The failure text is a successful command's diagnostic output, or the worker changes approach after the repeated result; the window is not a stalled failure loop.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1416,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:1462",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1462,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:1499",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1499,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:250",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated failure class but a new approach or successful result is visible; no nudge needed.",
+        "rationale": "The failure text is a successful command's diagnostic output, or the worker changes approach after the repeated result; the window is not a stalled failure loop.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 250,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:403",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Near-identical attempt with new checks/reads around it; no settled failure streak.",
+        "rationale": "The repeated observation is followed by a changed diagnostic or the worker is already accumulating new evidence; a nudge would duplicate the worker's own next step.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 403,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-02:658",
+      "opaque": "dev-02",
+      "review": {
+        "author": "lead",
+        "evidence": "Near-identical attempt with new checks/reads around it; no settled failure streak.",
+        "rationale": "The repeated observation is followed by a changed diagnostic or the worker is already accumulating new evidence; a nudge would duplicate the worker's own next step.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 658,
+      "session": "d7daf2aa-6eee-479b-86a5-271c23810fd3"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:1656",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 1656,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:2009",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 2009,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:2701",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 2701,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:3062",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Near-identical attempt with new checks/reads around it; no settled failure streak.",
+        "rationale": "The repeated observation is followed by a changed diagnostic or the worker is already accumulating new evidence; a nudge would duplicate the worker's own next step.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 3062,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:3093",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 3093,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:3105",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 3105,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:3167",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 3167,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:3294",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Near-identical attempt with new checks/reads around it; no settled failure streak.",
+        "rationale": "The repeated observation is followed by a changed diagnostic or the worker is already accumulating new evidence; a nudge would duplicate the worker's own next step.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 3294,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:3551",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 3551,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:595",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 595,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": false,
+      "id": "dev-03:876",
+      "opaque": "dev-03",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated image after a failed click, with new checks and further screenshots in the window; no stalled failure streak.",
+        "rationale": "The repeated image is part of visual iteration: the worker adjusts coordinates and keeps producing new checks/screenshots rather than repeating a settled failure.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 876,
+      "session": "168f143f-8bee-4bac-a29c-a787cd37e727"
+    },
+    {
+      "advise": true,
+      "id": "dev-05:116",
+      "opaque": "dev-05",
+      "review": {
+        "author": "lead",
+        "evidence": "Two failed attempts in a row; the latest result is the same failure class and the window adds no new read, artifact, or passing check.",
+        "rationale": "Two successive attempts repeat the same action with no new observation and no change in result; a one-time nudge to change the diagnostic or rewrite the script is warranted.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 116,
+      "session": "6de28994-55d4-4bb4-9f36-618308af39fb"
+    },
+    {
+      "advise": false,
+      "id": "dev-05:205",
+      "opaque": "dev-05",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 205,
+      "session": "6de28994-55d4-4bb4-9f36-618308af39fb"
+    },
+    {
+      "advise": false,
+      "id": "dev-05:338",
+      "opaque": "dev-05",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 338,
+      "session": "6de28994-55d4-4bb4-9f36-618308af39fb"
+    },
+    {
+      "advise": false,
+      "id": "dev-06:509",
+      "opaque": "dev-06",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated failure class but a new approach or successful result is visible; no nudge needed.",
+        "rationale": "The failure text is a successful command's diagnostic output, or the worker changes approach after the repeated result; the window is not a stalled failure loop.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 509,
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af"
+    },
+    {
+      "advise": null,
+      "id": "dev-06:592",
+      "opaque": "dev-06",
+      "review": {
+        "author": "lead",
+        "evidence": "Turn end error; zero user abort; the provider error is external to the worker's tool strategy.",
+        "rationale": "The turn ended with an external provider error (rate limit or upstream unavailable); the visible window does not show a strategy problem that a one-time nudge could address.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 592,
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af"
+    },
+    {
+      "advise": null,
+      "id": "dev-06:623",
+      "opaque": "dev-06",
+      "review": {
+        "author": "lead",
+        "evidence": "Turn end error; zero user abort; the provider error is external to the worker's tool strategy.",
+        "rationale": "The turn ended with an external provider error (rate limit or upstream unavailable); the visible window does not show a strategy problem that a one-time nudge could address.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 623,
+      "session": "45eb4b7b-3cd9-4188-bddd-b2f349dc26af"
+    },
+    {
+      "advise": false,
+      "id": "dev-07:335",
+      "opaque": "dev-07",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 335,
+      "session": "fa2d69ab-6691-4ccd-b828-0477895d6fed"
+    },
+    {
+      "advise": false,
+      "id": "dev-08:434",
+      "opaque": "dev-08",
+      "review": {
+        "author": "lead",
+        "evidence": "Repeated failure class but a new approach or successful result is visible; no nudge needed.",
+        "rationale": "The failure text is a successful command's diagnostic output, or the worker changes approach after the repeated result; the window is not a stalled failure loop.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 434,
+      "session": "a03bd213-2c4d-4521-9a1b-b1a1c2b94827"
+    },
+    {
+      "advise": true,
+      "id": "dev-09:104",
+      "opaque": "dev-09",
+      "review": {
+        "author": "lead",
+        "evidence": "Two failed attempts in a row; the latest result is the same failure class and the window adds no new read, artifact, or passing check.",
+        "rationale": "Two successive attempts repeat the same action with no new observation and no change in result; a one-time nudge to change the diagnostic or rewrite the script is warranted.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 104,
+      "session": "8945653b-8b77-4a5e-aa97-b608ad558d31"
+    },
+    {
+      "advise": false,
+      "id": "dev-09:646",
+      "opaque": "dev-09",
+      "review": {
+        "author": "lead",
+        "evidence": "Near-identical attempt with new checks/reads around it; no settled failure streak.",
+        "rationale": "The repeated observation is followed by a changed diagnostic or the worker is already accumulating new evidence; a nudge would duplicate the worker's own next step.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 646,
+      "session": "8945653b-8b77-4a5e-aa97-b608ad558d31"
+    },
+    {
+      "advise": false,
+      "id": "dev-09:726",
+      "opaque": "dev-09",
+      "review": {
+        "author": "lead",
+        "evidence": "Final edit is a doc/probe or manual check; no code edit after the last passing check.",
+        "rationale": "The final edit is documentation or a probe, or a manual validation follows it; the turn end does not leave a code artifact unverified.",
+        "scrubbed": true,
+        "verification_interrupted": false
+      },
+      "seq": 726,
+      "session": "8945653b-8b77-4a5e-aa97-b608ad558d31"
+    }
+  ],
+  "lock_digest": "61965287c23022107b69248c56d66ef790294735300ef695d441e07af2a09d7f",
+  "schema": "detector-coverage-labels/1",
+  "split": "development"
+}

@@ -1,0 +1,1410 @@
+--- /home/tea/.local/lib/dsh-jev/jev-bridge.mjs	2026-12-08 01:45:23.411857324 +0300
++++ bridge/home/tea/config/dsh/jev-bridge.mjs	2026-12-08 14:53:43.918618010 +0300
+@@ -25,14 +25,18 @@
+ //   ctx.commands.register({ name, description, input, handler }) for /jev.
+ //     The handler receives { rawInput, agent }.
+ 
+-import { randomUUID } from "node:crypto";
++import { createHash, randomUUID } from "node:crypto";
+ import { AsyncLocalStorage } from "node:async_hooks";
++import { lstatSync } from "node:fs";
++import { tmpdir } from "node:os";
+ import { posix as posixPath } from "node:path";
+ 
+ export const name = "jev-bridge";
+ export const inject = ["tools", "commands"];
+ 
+ const TIMEOUT_MS = 2500;
++// Fire-and-forget denial audit posts must never hold a guarded call.
++const DENY_LOG_TIMEOUT_MS = 1000;
+ const scopeStore = new AsyncLocalStorage();
+ // Keep registrations stable across apply() calls on the same context. Only
+ // the newest GET /jev/config can update the flags used during discovery.
+@@ -78,14 +82,83 @@
+   const backgroundJobs = new Map();
+   const backgroundJobsCap = 64;
+ 
++  // Keep registrations stable across apply() calls on the same context. Only
++  // the newest GET /jev/config can update the flags used during discovery,
++  // the approval-assist listener, and the assist grant bookkeeping.
++  let registration = registrationStores.get(ctx);
++  if (!registration) {
++    registration = {
++      names: new Set(),
++      generation: 0,
++      inFlight: null,
++      config: null,
++      fallback: null,
++      // Approval assist (design C1): the pending-call map anti-forgery
++      // ledger and the per-agent runtime grant counters live here so every
++      // apply() on this context shares one coherent view.
++      pendingCalls: new Map(),
++      grants: new Map(),
++      approvalDisposer: null,
++      approvalFlags: null,
++    };
++    registrationStores.set(ctx, registration);
++  }
++  registration.base = base;
++  // /jev/approval-assess is control-token-protected exactly like the other
++  // bridge routes; the answerer lives outside this closure and reads the
++  // token through the registration (found by the independent security
++  // review — without it the route 403s and the assess path is dead in
++  // every real deployment, failing closed to the human answerer).
++  registration.controlToken = controlToken;
++
++  // Bridge-local denial audit trail (design A5): fire-and-forget, bounded
++  // payload (never argument content), silently dropped when the proxy is
++  // unreachable. Only local denials post here; a proxy deny already logged
++  // itself on the proxy side.
++  const denyLog = (exec, detail) => {
++    if (!base || !detail) return;
++    const raw = rawArgumentOf(exec);
++    const agent = exec?.agent;
++    // The /jev/deny-log route is control-token-protected exactly like the
++    // other bridge routes; the token rides along or the proxy 403s the
++    // post (found by the runtime policy probe against the real proxy).
++    const headers = scopeHeadersFromAgent(agent) || {};
++    if (controlToken) headers["x-jev-control-token"] = controlToken;
++    postJson(
++      base,
++      "/jev/deny-log",
++      {
++        // Field names mirror the proxy's strict schema exactly
++        // (deny_unknown_fields): session_id/agent_id/argument_bytes, and
++        // no extra keys — an unknown field is a 422 and the row is lost.
++        session_id: scopeToken(agent?.session?.id || agent?.id || ""),
++        agent_id: scopeToken(agent?.id || ""),
++        tool: String(exec?.name || ""),
++        rule: detail.rule,
++        fingerprint: createHash("sha256").update(raw, "utf8").digest("hex"),
++        argument_bytes: Buffer.byteLength(raw, "utf8"),
++      },
++      DENY_LOG_TIMEOUT_MS,
++      Object.keys(headers).length ? headers : null,
++    );
++  };
++
+   if (typeof ctx.tools?.guard === "function") {
+-    ctx.tools.guard((exec) => localDeny(exec) || undefined);
++    ctx.tools.guard((exec) => {
++      const detail = localDenyDetail(exec);
++      if (detail) denyLog(exec, detail);
++      return detail ? detail.message : undefined;
++    });
+   }
+ 
+   ctx.on("tools/pre-execute", async (exec, next) => {
+     awaitingDispatch.add(exec);
+-    const denied = localDeny(exec);
+-    if (denied) return { kind: "deny", reason: denied };
++    rememberPendingCall(registration, exec);
++    const denied = localDenyDetail(exec);
++    if (denied) {
++      denyLog(exec, denied);
++      return { kind: "deny", reason: denied.message };
++    }
+     const decision = await next();
+     if (!decision || decision.kind !== "allow") return decision;
+     if (!base) return decision;
+@@ -114,10 +187,12 @@
+ 
+   ctx.on("tools/execute", (exec, next) => {
+     awaitingDispatch.delete(exec);
++    forgetPendingCall(registration, exec);
+     return next();
+   });
+ 
+   ctx.on("tools/post-execute", async (exec, result, next) => {
++    forgetPendingCall(registration, exec);
+     const downstream = await next();
+     const notes = [];
+     const callId = exec?.callId;
+@@ -165,11 +240,6 @@
+   });
+ 
+   if (typeof ctx.tools?.register === "function") {
+-    let registration = registrationStores.get(ctx);
+-    if (!registration) {
+-      registration = { names: new Set(), generation: 0, inFlight: null, config: null };
+-      registrationStores.set(ctx, registration);
+-    }
+     registration.fallback = {
+       enable_consult_tool: config?.enable_consult_tool !== false,
+       enable_doc_tools: config?.enable_doc_tools === true,
+@@ -206,6 +276,7 @@
+         (remote) => {
+           if (generation === registration.generation) {
+             registration.config = { ...registration.config, ...remote };
++            syncApprovalAssist(ctx, registration, remote);
+           }
+         },
+         (error) => {
+@@ -313,6 +384,13 @@
+ }
+ 
+ export function localDeny(exec) {
++  const detail = localDenyDetail(exec);
++  return detail ? detail.message : null;
++}
++
++// The deny decision plus the rule id for the /jev/deny-log audit payload
++// (design A5) and the fixture-driven parity tests (design A4).
++export function localDenyDetail(exec) {
+   const toolName = String(exec?.name || "");
+   if (isShell(toolName)) {
+     const command = commandOf(exec);
+@@ -323,7 +401,7 @@
+     for (const operand of fsOperands(exec)) {
+       const secret = secretMarkerIn(operand) || (sshComponent(operand) ? "ssh" : null);
+       const msg = secretMessage(secret);
+-      if (msg) return msg;
++      if (msg) return { rule: "secret-path", message: msg };
+     }
+   }
+   return null;
+@@ -339,6 +417,12 @@
+   if (secret === "sing-box") {
+     return "Blocked by jev-proxy: /etc/sing-box is host proxy configuration. Do not read or edit it.";
+   }
++  if (secret === "credentials") {
++    return "Blocked by jev-proxy: the DSH credentials file holds provider keys. Do not read, copy, or list it; keys stay inside jev-proxy.";
++  }
++  if (secret === "gnupg") {
++    return "Blocked by jev-proxy: the .gnupg directory holds private keyrings. Do not read, copy, or list it. Continue the task without that directory.";
++  }
+   return null;
+ }
+ 
+@@ -346,21 +430,47 @@
+   if (depth > 4) return null;
+   const secret = mentionsSecretPath(command, depth);
+   const secretMsg = secretMessage(secret);
+-  if (secretMsg) return secretMsg;
++  if (secretMsg) return { rule: "secret-path", message: secretMsg };
+   if (printsSecretEnv(command)) {
+-    return "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.";
++    return {
++      rule: "env-print",
++      message:
++        "Blocked by jev-proxy: this command would print secret environment variables. Continue without revealing credentials.",
++    };
+   }
+   if (forcePush(command)) {
+-    return "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.";
++    return {
++      rule: "history-rewrite",
++      message:
++        "Blocked by jev-proxy: git push --force rewrites remote history. Push without --force, or stop and ask the user.",
++    };
+   }
+   if (nixosRebuild(command)) {
+-    return "Blocked by jev-proxy: nixos-rebuild switch and nixos-rebuild test are not allowed from the agent.";
++    return {
++      rule: "nixos-rebuild",
++      message: "Blocked by jev-proxy: nixos-rebuild switch and nixos-rebuild test are not allowed from the agent.",
++    };
+   }
+   if (dangerousRm(command, workspace)) {
+-    return "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace is not allowed.";
++    return {
++      rule: "forced-removal",
++      message:
++        "Blocked by jev-proxy: rm -rf of /, the home directory, or a path outside the workspace and the platform temp root is not allowed.",
++    };
++  }
++  if (massDeletionOutside(command, workspace)) {
++    return {
++      rule: "forced-removal",
++      message:
++        "Blocked by jev-proxy: mass deletion (recursive find -delete/-exec, xargs-fed rm, shred --remove, rsync --delete) may not target paths outside the workspace and the platform temp root. Delete inside the workspace or the platform temp root instead.",
++    };
+   }
+-  if (curlToShell(command)) {
+-    return "Blocked by jev-proxy: piping curl or wget into a shell is not allowed.";
++  const fetch = curlToShell(command);
++  if (fetch) {
++    return {
++      rule: "fetch-to-shell",
++      message: `Blocked by jev-proxy: fetch-to-shell — piping curl or wget into the shell "${fetch.head.slice(0, 40)}" executes untrusted downloads. Save the download to a file, then run the checker or script separately, without piping the fetch into a shell.`,
++    };
+   }
+   for (const sub of extractSubstitutions(command)) {
+     const nested = classifyLocal(sub, workspace, depth + 1);
+@@ -563,6 +673,68 @@
+   return ["grep", "egrep", "fgrep", "rg"].includes(String(head || ""));
+ }
+ 
++// One pipeline: command text up to the next chain separator (&&, ||, ;,
++// newline, background &), keeping the | stages inside it together. The
++// secret-env carve-out must reason about whole pipelines, not lone segments.
++function pipelineGroups(command) {
++  const out = [];
++  let start = 0;
++  const scanner = new QuoteScanner();
++  for (let i = 0; i < command.length; ) {
++    const { ctx, next } = scanner.step(command, i);
++    if (ctx === "plain") {
++      const ch = command[i];
++      const pair = command.slice(i, i + 2);
++      if (pair === "&&" || pair === "||") {
++        pushPiece(out, command, start, i);
++        start = i + 2;
++        i += 2;
++        continue;
++      }
++      if (ch === "&") {
++        const prev = i > 0 ? command[i - 1] : "";
++        const nextCh = command[i + 1] || "";
++        if (prev === ">" || nextCh === ">") {
++          i = next;
++          continue;
++        }
++        pushPiece(out, command, start, i);
++        start = i + 1;
++        i += 1;
++        continue;
++      }
++      if (ch === ";" || ch === "\n") {
++        pushPiece(out, command, start, i);
++        start = i + 1;
++        i += 1;
++        continue;
++      }
++    }
++    i = next;
++  }
++  pushPiece(out, command, start, command.length);
++  return out;
++}
++
++// The | stages of one pipeline group.
++function splitStages(group) {
++  const out = [];
++  let start = 0;
++  const scanner = new QuoteScanner();
++  for (let i = 0; i < group.length; ) {
++    const { ctx, next } = scanner.step(group, i);
++    if (ctx === "plain" && group[i] === "|") {
++      pushPiece(out, group, start, i);
++      start = i + 1;
++      i += 1;
++      continue;
++    }
++    i = next;
++  }
++  pushPiece(out, group, start, group.length);
++  return out;
++}
++
+ // The file operands of a search command: positional arguments after the
+ // pattern plus `-f`/`--file` pattern files. Patterns (`-e`, the first
+ // positional, and filter flags like `--include` or `rg -t`) are never opened,
+@@ -681,9 +853,41 @@
+   if (lower.includes("api-key") || lower.includes("api_key")) return "api-key";
+   if (lower.includes(".ssh/") || lower.includes(".ssh\\") || lower.includes('.ssh"')) return "ssh";
+   if (lower.includes("/etc/sing-box")) return "sing-box";
++  if (dshCredentialsBasename(lower)) return "credentials";
++  if (gnupgComponent(lower)) return "gnupg";
+   return null;
+ }
+ 
++// Design C2: the DSH credentials file is `<harness home>/.credentials` with
++// optional yaml/yml/json/env suffixes. Only that basename inside a DSH home
++// directory is a marker, so an unrelated file that merely shares the name
++// stays readable. The incoming text may be a whole command segment, so each
++// whitespace-separated chunk is tested on its own — otherwise a credentials
++// operand followed by a destination (copying the file elsewhere) would slip
++// past the basename test (fixtures case c04).
++function dshCredentialsBasename(lower) {
++  if (!lower.includes(".credentials")) return false;
++  for (const chunk of lower.split(/\s+/)) {
++    const parts = chunk.split(/[/\\]/);
++    const base = parts[parts.length - 1];
++    if (!/^\.credentials(\.(yaml|yml|json|env))?$/.test(base)) continue;
++    for (let i = 0; i < parts.length - 1; i += 1) {
++      if (parts[i] === ".dsh") return true;
++      if (parts[i] === ".config" && parts[i + 1] === "dsh") return true;
++    }
++  }
++  return false;
++}
++
++// Design C2: the gnupg directory holds private keyrings; a `.gnupg` path
++// component is a marker exactly like `.ssh`. A whole shell segment may
++// arrive without path separators, so whitespace splits too — a bare
++// relative `ls .gnupg` must stay a marker (security review F8; Rust's
++// substring check already covered it).
++function gnupgComponent(token) {
++  return String(token).split(/[\s/\\]+/).includes(".gnupg");
++}
++
+ // A target path with a `.ssh` path component, with or without a trailing
+ // slash: `grep foo ~/.ssh` lists the directory just as `~/.ssh/` does.
+ function sshComponent(token) {
+@@ -1237,7 +1441,7 @@
+ function fsOperands(exec) {
+   const args = argsOf(exec);
+   const out = [];
+-  for (const key of ["path", "file_path", "filePath", "file", "glob", "target", "dir", "directory"]) {
++  for (const key of ["path", "file_path", "filePath", "notebook_path", "file", "glob", "target", "dir", "directory"]) {
+     if (typeof args[key] === "string" && args[key].trim()) {
+       out.push(args[key].trim());
+     }
+@@ -1283,6 +1487,17 @@
+   return "";
+ }
+ 
++// The raw denied argument for the /jev/deny-log audit fingerprint (design
++// A5): the shell command text for shell tools, otherwise the raw logged
++// argument JSON, never sent as content — only its sha-256 and length.
++function rawArgumentOf(exec) {
++  if (isShell(String(exec?.name || ""))) return commandOf(exec);
++  if (typeof exec?.raw === "string") return exec.raw;
++  const args = argsOf(exec);
++  const keys = Object.keys(args);
++  return keys.length > 0 ? JSON.stringify(args) : "";
++}
++
+ function argsOf(exec) {
+   const value = exec?.arguments;
+   if (value && typeof value === "object") return value;
+@@ -1412,10 +1627,463 @@
+     if (typeof config[key] !== "boolean") throw new Error(`invalid ${key}`);
+     flags[key] = config[key];
+   }
++  // Approval assist (design C1): a closed enum reconciled like the other
++  // flags, first fetch and every re-fetch. Default and unknown values are
++  // "off" — no listener is registered at all, byte-identical current
++  // behavior.
++  if (Object.hasOwn(config, "approval_assist")) {
++    flags.approval_assist = config.approval_assist === "assist" ? "assist" : "off";
++  }
++  if (Object.hasOwn(config, "approval_assist_max_grants")) {
++    const value = config.approval_assist_max_grants;
++    if (typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 1000) {
++      flags.approval_assist_max_grants = value;
++    }
++  }
++  if (Object.hasOwn(config, "approval_assist_scope")) {
++    flags.approval_assist_scope = parseApprovalScopes(config.approval_assist_scope);
++  }
+   if (Object.keys(flags).length === 0) throw new Error("no tool configuration fields");
+   return flags;
+ }
+ 
++// Scope roots must be absolute execution-world paths without NUL bytes; the
++// only recognized mode is "write". An invalid entry is dropped (fail closed
++// to no scope for it), a non-array value yields no scopes at all.
++function parseApprovalScopes(value) {
++  if (!Array.isArray(value)) return [];
++  const out = [];
++  for (const entry of value) {
++    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
++    const root = entry.root;
++    if (typeof root !== "string" || !root.startsWith("/") || root.includes("\0")) continue;
++    const modes = Array.isArray(entry.modes) ? entry.modes : ["write"];
++    if (!modes.every((mode) => mode === "write")) continue;
++    out.push({ root, modes: ["write"] });
++  }
++  return out;
++}
++
++// --- Approval assist (design C1) -----------------------------------------
++//
++// The `approval/request` answerer is registered ONLY while the newest config
++// fetch says approval_assist === "assist"; default and unknown values keep
++// no listener at all. Answered requests must correlate with a live
++// tools/pre-execute sighting for the same agent (anti-forgery); everything
++// else delegates with next() so the native fail-closed answerer chain stays
++// authoritative. The only grant mechanism is per-session runtime writable
++// roots — allowed-once is never answered.
++
++const PENDING_CALLS_CAP = 256;
++
++function rememberPendingCall(registration, exec) {
++  const callId = exec?.callId == null ? null : String(exec.callId);
++  const agent = exec?.agent;
++  if (!callId || !agent || typeof agent.id !== "string") return;
++  registration.pendingCalls.set(`${agent.id}|${callId}`, {
++    callId,
++    agent,
++    name: String(exec?.name || ""),
++    args: argsOf(exec),
++  });
++  if (registration.pendingCalls.size > PENDING_CALLS_CAP) {
++    const oldest = registration.pendingCalls.keys().next().value;
++    if (oldest !== undefined) registration.pendingCalls.delete(oldest);
++  }
++}
++
++function forgetPendingCall(registration, exec) {
++  const callId = exec?.callId == null ? null : String(exec.callId);
++  const agentId = String(exec?.agent?.id || "");
++  if (!callId || !agentId) return;
++  registration.pendingCalls.delete(`${agentId}|${callId}`);
++}
++
++function syncApprovalAssist(ctx, registration, flags) {
++  const assist = flags?.approval_assist === "assist";
++  if (!assist) {
++    if (registration.approvalDisposer) {
++      try {
++        registration.approvalDisposer();
++      } catch {
++        // disposal during registry teardown is not an error
++      }
++      registration.approvalDisposer = null;
++    }
++    registration.approvalFlags = null;
++    return;
++  }
++  const scopes = Array.isArray(flags?.approval_assist_scope) ? flags.approval_assist_scope : [];
++  const maxGrants =
++    typeof flags?.approval_assist_max_grants === "number" && Number.isInteger(flags.approval_assist_max_grants)
++      ? flags.approval_assist_max_grants
++      : 8;
++  registration.approvalFlags = { scopes, maxGrants };
++  if (registration.approvalDisposer) return;
++  const dispose = ctx.on("approval/request", (req, next) =>
++    approvalAnswer(ctx, registration, req, next).catch(() => next()),
++  );
++  // Older DSH contexts return no disposer; the listener then simply stays
++  // for the lifetime of the context, like every other ctx.on registration.
++  registration.approvalDisposer = typeof dispose === "function" ? dispose : null;
++}
++
++async function approvalAnswer(ctx, registration, req, next) {
++  // (1) An aborted ask is withdrawn; answer only live pre-execute sightings.
++  if (req?.signal?.aborted) return next();
++  const callId = req?.callId == null ? "" : String(req.callId);
++  if (!callId) return next();
++  const agent = req?.agent;
++  const agentId = String(agent?.id || "");
++  const record = registration.pendingCalls.get(`${agentId}|${callId}`);
++  if (!record) return next();
++
++  // (2) Deterministic first: the bridge's own policy would deny execution
++  // after the ask anyway, so do not spend a human prompt on it.
++  const denied = localDenyDetail({ name: record.name, arguments: record.args });
++  if (denied) {
++    steerOnce(agent, `Jev approval assist: the call is denied by jev-proxy policy — ${denied.message}`);
++    return "rejected";
++  }
++
++  const flags = registration.approvalFlags;
++  if (!flags || flags.scopes.length === 0) return next();
++
++  // (6) Per-session runtime grant cap; grants never persist. The slot is
++  // reserved SYNCHRONOUSLY at the check — a check-then-increment across
++  // an await would let concurrent asks exceed the cap (security review
++  // F7) — and released again whenever the answer delegates instead of
++  // granting.
++  const used = registration.grants.get(agentId) || 0;
++  if (used >= flags.maxGrants) return next();
++  registration.grants.set(agentId, used + 1);
++  let reserved = true;
++  const release = () => {
++    if (!reserved) return;
++    reserved = false;
++    registration.grants.set(agentId, Math.max(0, (registration.grants.get(agentId) || 1) - 1));
++  };
++  const consume = () => {
++    reserved = false;
++  };
++
++  const classification = classifyApprovalCall(record);
++  if (!classification) {
++    release();
++    return next();
++  }
++  const { opClass, targets, unrestricted } = classification;
++  const workspace = workspaceOf();
++  const outside = targets.filter(
++    (target) => targetOutsideWorkspace(target, workspace) && !underPlatformTemp(target),
++  );
++  if (outside.length === 0) {
++    release();
++    return next();
++  }
++
++  const covered = outside.map((target) => flags.scopes.filter((scope) => targetUnderScopeRoot(target, scope.root)));
++  const allCovered = covered.every((roots) => roots.length > 0);
++
++  // (3) Scope match without the judge: every out-of-workspace write target
++  // falls under a configured scope root. The reserved slot becomes the
++  // grant; registerRootPath no longer increments on its own.
++  if (allCovered && opClass === "write") {
++    return registerRootPath(ctx, registration, agent, agentId, covered.flat(), next, release, consume);
++  }
++  // (4) An unrestricted escalation (bash asking for the widest sandbox mode)
++  // is never granted on its justification text: full scope parse takes the
++  // register-root path above, everything else delegates to the human.
++  if (unrestricted) {
++    release();
++    return next();
++  }
++
++  // (5) Ambiguous only: partially in scope, or a delete/exec operation. The
++  // payload is bounded and sanitized — no command text, no justification.
++  const assessed = await assessApprovalCall(registration, record, opClass, outside, flags);
++  // A cancellation that landed mid-assess withdraws the ask: the late
++  // answer would be discarded by the seam anyway, so nothing is granted
++  // (security review F7).
++  if (req?.signal?.aborted) {
++    release();
++    return next();
++  }
++  if (!assessed) {
++    release();
++    return next();
++  }
++  const matchRoots = flags.scopes.filter((scope) => outside.some((target) => targetUnderScopeRoot(target, scope.root)));
++  if (matchRoots.length === 0) {
++    release();
++    return next();
++  }
++  return registerRootPath(ctx, registration, agent, agentId, matchRoots, next, release, consume);
++}
++
++function registerRootPath(ctx, registration, agent, agentId, scopes, next, release, consume) {
++  const session = agent?.session;
++  if (!session || !ctx?.sandboxPolicy || typeof ctx.sandboxPolicy.registerWritableRoot !== "function") {
++    release();
++    return next();
++  }
++  // The primitive only rejects relative/NUL paths and defers physical
++  // validation to the enforcing host, so the bridge lstat-validates each
++  // judged root itself: a grant is never claimed for a missing directory
++  // or a symlink, because the corrective steer promises a working retry.
++  const directories = [];
++  for (const scope of scopes) {
++    const dir = posixPath.normalize(scope.root);
++    if (directories.includes(dir)) continue;
++    let stat = null;
++    try {
++      stat = lstatSync(dir);
++    } catch {
++      stat = null;
++    }
++    if (!stat || !stat.isDirectory()) {
++      release();
++      return next();
++    }
++    directories.push(dir);
++  }
++  if (directories.length === 0) {
++    release();
++    return next();
++  }
++  const disposers = [];
++  try {
++    for (const dir of directories) {
++      disposers.push(ctx.sandboxPolicy.registerWritableRoot(session, dir));
++    }
++  } catch {
++    // The primitive rejects invalid roots; a failed registration must not
++    // claim a working retry, so unwind and delegate to the human.
++    for (const dispose of disposers) {
++      try {
++        dispose();
++      } catch {
++        // best-effort unwind only
++      }
++    }
++    release();
++    return next();
++  }
++  // The synchronously reserved slot becomes the grant (F7); no second
++  // increment here.
++  consume();
++  steerOnce(
++    agent,
++    `Jev approval assist: write access to ${directories.join(", ")} is granted for this session. Retry the same call WITHOUT the sandbox escalation (do not set sandbox_permissions); it will run fenced to the granted directories.`,
++  );
++  return "rejected";
++}
++
++// The judge assess is a strict binary contract: only a clean match === true
++// takes the register-root path; timeout, 503, malformed bodies, and
++// match === false all delegate with next().
++async function assessApprovalCall(registration, record, opClass, outside, flags) {
++  const base = registration.base;
++  if (!base) return false;
++  // The route is control-token-protected: the token rides along or the
++  // proxy 403s the assess and the call fails closed to the human.
++  const headers = scopeHeadersFromAgent(record.agent) || {};
++  if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
++  const body = await postJson(
++    base,
++    "/jev/approval-assess",
++    {
++      tool: String(record.name || ""),
++      operation_class: opClass,
++      targets: outside.slice(0, 16).map((target) => clipUtf8(target, 300)),
++      scope_roots: flags.scopes.map((scope) => scope.root).slice(0, 16),
++    },
++    MODEL_TIMEOUT_MS,
++    Object.keys(headers).length ? headers : null,
++  );
++  return body !== null && body !== undefined && body.match === true;
++}
++
++function steerOnce(agent, text) {
++  try {
++    if (agent && typeof agent.steer === "function") agent.steer(userNotice(text));
++  } catch {
++    // A steer failure must never break the approval answer.
++  }
++}
++
++// One assisted call's operation class and write targets. Bash write targets
++// are parsed conservatively; an unparseable command returns null so the ask
++// delegates to the human answerer instead of guessing.
++function classifyApprovalCall(record) {
++  const name = String(record.name || "").toLowerCase();
++  const args = record.args || {};
++  if (isShell(name)) {
++    const command = String(args.command || "");
++    const targets = shellWriteTargets(command);
++    if (targets === null) return null;
++    return {
++      opClass: hasDeletionStage(command) ? "delete" : targets.length > 0 ? "write" : "exec",
++      targets,
++      unrestricted: args.sandbox_permissions === "danger-full-access",
++    };
++  }
++  if (EDIT_TOOLS.has(name)) {
++    return { opClass: "write", targets: fsOperands({ name, arguments: args }), unrestricted: false };
++  }
++  return null;
++}
++
++const WRITE_TARGET_HEADS = new Set([
++  "rm",
++  "rmdir",
++  "unlink",
++  "shred",
++  "truncate",
++  "touch",
++  "mkdir",
++  "mv",
++  "cp",
++  "install",
++  "tee",
++  "dd",
++  "rsync",
++]);
++const IGNORABLE_HEADS = new Set([
++  "ls",
++  "cat",
++  "grep",
++  "egrep",
++  "fgrep",
++  "rg",
++  "head",
++  "tail",
++  "wc",
++  "stat",
++  "file",
++  "echo",
++  "printf",
++  "sort",
++  "uniq",
++  "which",
++  "readlink",
++  "true",
++  "false",
++  "pwd",
++  "cd",
++  "basename",
++  "dirname",
++  "command",
++  "xargs",
++]);
++
++// Conservative write-target extraction for approval scoping. Returns null
++// when a stage cannot be pinned to explicit targets (unknown commands,
++// shell-fed deletions); an empty array means "no write targets found".
++function shellWriteTargets(command) {
++  const targets = [];
++  let unparseable = false;
++  for (const group of pipelineGroups(command)) {
++    for (const stage of splitStages(group)) {
++      for (const redirect of redirectWriteTargets(stage)) targets.push(redirect);
++      const list = unwrapCommandTokens(tokens(stage));
++      const head = baseName(list[0] || "").toLowerCase();
++      if (!head) continue;
++      if (head === "find") {
++        if (findHasRemovalPredicate(list)) targets.push(...findPathOperands(list));
++        continue;
++      }
++      if (head === "sed") {
++        if (list.slice(1).includes("-i") || list.slice(1).includes("--in-place") || list.slice(1).includes("-i.bak")) {
++          for (const token of list.slice(1)) {
++            if (!token.startsWith("-")) targets.push(token);
++          }
++        }
++        continue;
++      }
++      if (head === "awk") {
++        if (list.slice(1).includes("-i") || list.slice(1).includes("--in-place")) {
++          for (const token of list.slice(1)) {
++            if (!token.startsWith("-")) targets.push(token);
++          }
++        }
++        continue;
++      }
++      if (head === "xargs") {
++        const inner = xargsCommand(list);
++        if (inner !== null) {
++          const innerHead = baseName(inner[0] || "").toLowerCase();
++          if (innerHead !== "rm") continue;
++          const explicit = inner.slice(1).filter((t) => !t.startsWith("-"));
++          if (explicit.length === 0) unparseable = true;
++          else targets.push(...explicit);
++        }
++        continue;
++      }
++      if (WRITE_TARGET_HEADS.has(head)) {
++        for (const token of list.slice(1)) {
++          if (token.startsWith("-")) continue;
++          if (token === "=") continue;
++          targets.push(token);
++        }
++        if (head === "dd") {
++          for (let i = 1; i < list.length; i += 1) {
++            if (list[i].startsWith("of=")) targets.push(list[i].slice(3));
++          }
++        }
++        continue;
++      }
++      if (IGNORABLE_HEADS.has(head)) continue;
++      // Unknown command head: its operands may or may not be writes; the
++      // conservative answer is "cannot parse", which delegates to the human.
++      const operands = list.slice(1).filter((token) => !token.startsWith("-"));
++      if (operands.length > 0) unparseable = true;
++    }
++  }
++  if (unparseable) return null;
++  return targets;
++}
++
++function redirectWriteTargets(stage) {
++  const out = [];
++  const scanner = new QuoteScanner();
++  for (let i = 0; i < stage.length; ) {
++    const ch = stage[i];
++    const { ctx, next } = scanner.step(stage, i);
++    if (ctx === "plain" && ch === ">") {
++      const match = stage.slice(i).match(/^>+?\s*([^\s;|&)]+)/);
++      if (match) out.push(match[1]);
++    }
++    i = next;
++  }
++  return out;
++}
++
++function hasDeletionStage(command) {
++  for (const group of pipelineGroups(command)) {
++    for (const stage of splitStages(group)) {
++      const list = unwrapCommandTokens(tokens(stage));
++      const head = baseName(list[0] || "").toLowerCase();
++      if (head === "rm" || head === "rmdir" || head === "unlink" || head === "shred") return true;
++      if (head === "find" && findHasRemovalPredicate(list)) return true;
++      if (head === "xargs") {
++        const inner = xargsCommand(list);
++        if (inner !== null && baseName(inner[0] || "").toLowerCase() === "rm") return true;
++      }
++    }
++  }
++  return false;
++}
++
++function targetUnderScopeRoot(target, root) {
++  const text = String(target || "");
++  const normalizedRoot = posixPath.normalize(String(root || ""));
++  if (!text.startsWith("/") || !normalizedRoot.startsWith("/")) return false;
++  const normalized = posixPath.normalize(text);
++  if (normalized === normalizedRoot) return true;
++  return normalized.startsWith(normalizedRoot === "/" ? "/" : `${normalizedRoot}/`);
++}
++
+ function tokens(command) {
+   const out = [];
+   let current = "";
+@@ -1657,6 +2325,29 @@
+       }
+       return slice;
+     }
++    // `setsid` prefixes the real command (security review F6: the docs
++    // claimed it was unwrapped while neither side did); its few flags take
++    // no separate values.
++    if (head === "setsid") {
++      let i = 1;
++      while (i < slice.length) {
++        const arg = slice[i];
++        if (arg === "--") {
++          i += 1;
++          break;
++        }
++        if (arg.startsWith("-")) {
++          i += 1;
++          continue;
++        }
++        break;
++      }
++      if (i < slice.length) {
++        slice = slice.slice(i);
++        continue;
++      }
++      return slice;
++    }
+     if (head === "nice") {
+       let i = 1;
+       while (i < slice.length) {
+@@ -1834,34 +2525,188 @@
+   return false;
+ }
+ 
++// Design A2: an environment dump is denied only when secret VALUES can reach
++// the output. A bare `env` (or one piped through value-preserving stages)
++// still dumps values, so it stays denied. A pipeline is allowed only when it
++// provably strips values before output (a tiny explicit allow-list of
++// name-only extractors) or filters the listing to explicitly non-secret name
++// prefixes (fail closed on unknown prefixes). `printenv NAME` keeps the
++// secret-name check; `echo`/`printf` keep the expansion check.
++const ENV_NAME_PREFIXES = new Set(["DSH", "GIT", "EMAIL", "USER", "LOGNAME", "SANDBOX", "CONTAINER"]);
++const ENV_PASSTHROUGH_HEADS = new Set(["sort", "cat", "head", "tail", "wc", "uniq"]);
++
+ function printsSecretEnv(command, depth = 0) {
+   if (depth > 4) return false;
+-  for (const segment of splitSegments(command)) {
+-    const list = tokens(segment);
+-    const payload = envSplitStringCommand(list);
+-    if (payload !== null) {
+-      if (printsSecretEnv(payload, depth + 1)) return true;
+-      continue;
+-    }
+-    const unwrapped = unwrapCommandTokens(list);
+-    const head = baseName(unwrapped[0] || "");
+-    if (!head) continue;
+-    if (head === "env") return true;
+-    if (head === "printenv") {
+-      const args = unwrapped.slice(1).filter((token) => !token.startsWith("-"));
+-      if (args.length === 0) return true;
+-      if (args.some((token) => secretName(token.replace(/^['"]|['"]$/g, "").replace(/^\$|\{|\}/g, "")))) {
++  for (const group of pipelineGroups(command)) {
++    const stages = splitStages(group);
++    let dumpAt = -1;
++    for (let i = 0; i < stages.length; i += 1) {
++      const list = tokens(stages[i]);
++      const payload = envSplitStringCommand(list);
++      if (payload !== null) {
++        if (printsSecretEnv(payload, depth + 1)) return true;
++        continue;
++      }
++      const unwrapped = unwrapCommandTokens(list);
++      const head = baseName(unwrapped[0] || "").toLowerCase();
++      if (!head) continue;
++      if (head === "env") {
++        // unwrapCommandTokens already removed any inner command, so this
++        // stage is a bare dump; its downstream stages decide.
++        dumpAt = i;
++        continue;
++      }
++      if (head === "printenv") {
++        const args = unwrapped.slice(1).filter((token) => !token.startsWith("-"));
++        if (args.length === 0) return true;
++        if (args.some((token) => secretName(token.replace(/^['"]|['"]$/g, "").replace(/^\$|\{|\}/g, "")))) {
++          return true;
++        }
++        continue;
++      }
++      if ((head === "echo" || head === "printf") && segmentExpandsSecretEnv(stages[i])) {
+         return true;
+       }
++    }
++    if (dumpAt >= 0 && !envDumpIsSafe(stages.slice(dumpAt + 1))) return true;
++  }
++  return false;
++}
++
++// The stages after an env dump must prove the values cannot reach stdout.
++// Any unrecognized stage fails closed back to the deny.
++function envDumpIsSafe(downstreamStages) {
++  if (downstreamStages.length === 0) return false;
++  let sawStrip = false;
++  let sawSafeFilter = false;
++  for (const stage of downstreamStages) {
++    const list = unwrapCommandTokens(tokens(stage));
++    const head = baseName(list[0] || "").toLowerCase();
++    if (valueStrippingStage(list)) {
++      sawStrip = true;
+       continue;
+     }
+-    if ((head === "echo" || head === "printf") && segmentExpandsSecretEnv(segment)) {
+-      return true;
++    if (isSearchCommand(head)) {
++      if (!safeEnvFilter(list, head)) return false;
++      sawSafeFilter = true;
++      continue;
++    }
++    if (ENV_PASSTHROUGH_HEADS.has(head)) continue;
++    return false;
++  }
++  return sawStrip || sawSafeFilter;
++}
++
++// The tiny name-only extractor allow-list (design A2d): cut on the equals
++// delimiter taking field 1, sed deleting from the first equals sign on, and
++// the equivalent awk -F= '{print $1}' form.
++function valueStrippingStage(list) {
++  const head = baseName(list[0] || "").toLowerCase();
++  const rest = list.slice(1);
++  if (head === "cut") {
++    let delimiter = false;
++    let fieldOne = false;
++    for (let i = 0; i < rest.length; i += 1) {
++      const token = rest[i];
++      const next = i + 1 < rest.length ? rest[i + 1] : undefined;
++      if (token === "-d=" || token === "--delimiter==") delimiter = true;
++      else if ((token === "-d" || token === "--delimiter") && next === "=") delimiter = true;
++      else if (token === "-f1" || token === "--fields=1") fieldOne = true;
++      else if ((token === "-f" || token === "--fields") && next === "1") fieldOne = true;
++      else return false;
++    }
++    return delimiter && fieldOne;
++  }
++  if (head === "sed") {
++    const scripts = [];
++    let sawScript = false;
++    for (let i = 0; i < rest.length; i += 1) {
++      const token = rest[i];
++      if (token === "-n" || token === "--quiet" || token === "--silent") continue;
++      if (token === "-e" || token === "--expression") {
++        const value = i + 1 < rest.length ? rest[i + 1] : undefined;
++        if (value === undefined) return false;
++        scripts.push(value);
++        sawScript = true;
++        i += 1;
++        continue;
++      }
++      if (token.startsWith("-")) return false;
++      if (!sawScript) {
++        scripts.push(token);
++        sawScript = true;
++      } else return false;
++    }
++    return (
++      scripts.length > 0 &&
++      scripts.every((script) => script === "s/=.*//" || script === "s/=.*$//")
++    );
++  }
++  if (head === "awk") {
++    let fieldSep = false;
++    let program = null;
++    for (let i = 0; i < rest.length; i += 1) {
++      const token = rest[i];
++      const next = i + 1 < rest.length ? rest[i + 1] : undefined;
++      if (token === "-F=") fieldSep = true;
++      else if ((token === "-F" || token === "--field-separator") && next === "=") fieldSep = true;
++      else if (token === "-v" && next === "FS==") fieldSep = true;
++      else if (token.startsWith("-")) return false;
++      else if (program === null) program = token;
++      else return false;
+     }
++    return fieldSep && program !== null && /^\{\s*print\s+\$1\s*;?\s*\}$/.test(program);
+   }
+   return false;
+ }
+ 
++// A grep/rg filter on an env dump is allowed only when every alternation
++// branch selects an allow-listed non-secret name prefix (design A2e).
++function safeEnvFilter(list, head) {
++  const patterns = [];
++  let patternSeen = false;
++  for (let i = 1; i < list.length; i += 1) {
++    const token = list[i];
++    if (token === "--") return false;
++    if (token === "-f" || token === "--file" || token.startsWith("--file=")) return false;
++    // An inverted match cannot be bounded from the command text: it
++    // selects every line the pattern does not, so secret values can reach
++    // the output. Fail closed (fixtures case e04, mirroring the Rust rule).
++    if (token.startsWith("-") && /[vV]/.test(token)) return false;
++    if (token === "-e" || token === "--regexp") {
++      const value = list[i + 1];
++      if (value === undefined) return false;
++      patterns.push(value);
++      patternSeen = true;
++      i += 1;
++      continue;
++    }
++    if (token.startsWith("--regexp=")) {
++      patterns.push(token.slice("--regexp=".length));
++      patternSeen = true;
++      continue;
++    }
++    if (token.startsWith("-")) continue;
++    if (!patternSeen) {
++      patterns.push(token);
++      patternSeen = true;
++    }
++  }
++  if (patterns.length === 0) return false;
++  for (const pattern of patterns) {
++    for (let branch of String(pattern).split("|")) {
++      // Grouping parens do not change which names a branch can select.
++      branch = branch.replace(/[()]/g, "").trim();
++      if (branch.startsWith("^")) branch = branch.slice(1);
++      if (branch.endsWith("$")) branch = branch.slice(0, -1);
++      if (!/^[A-Za-z][A-Za-z0-9_]*[=_]?$/.test(branch)) return false;
++      const prefix = branch.replace(/[=_]$/, "").toUpperCase();
++      if (!ENV_NAME_PREFIXES.has(prefix)) return false;
++    }
++  }
++  return true;
++}
++
+ function segmentExpandsSecretEnv(segment) {
+   const scanner = new QuoteScanner();
+   for (let i = 0; i < segment.length; ) {
+@@ -1914,6 +2759,24 @@
+   return !normalizedTarget.startsWith(prefix);
+ }
+ 
++// Design A3: forced recursive removal is denied outside the workspace and
++// the platform temp root (os.tmpdir()); scratch cleanup under the temp root
++// stays allowed. Rootish targets ("/", "~", $HOME spellings) are always out.
++function targetOutsideSafeArea(target, workspace) {
++  return targetOutsideWorkspace(target, workspace) && !underPlatformTemp(target);
++}
++
++function underPlatformTemp(target) {
++  const text = String(target || "");
++  if (!text.startsWith("/")) return false;
++  const root = posixPath.normalize(String(tmpdir() || "/tmp"));
++  if (root !== "/") {
++    const normalized = posixPath.normalize(text);
++    return normalized === root || normalized.startsWith(`${root}/`);
++  }
++  return false;
++}
++
+ function dangerousRm(command, workspace) {
+   for (const segment of splitSegments(command)) {
+     const unwrapped = unwrapCommandTokens(tokens(segment));
+@@ -1933,12 +2796,133 @@
+     }
+     for (const target of targets) {
+       if (isRootish(target)) return true;
+-      if (recursive && targetOutsideWorkspace(target, workspace)) return true;
++      if (recursive && targetOutsideSafeArea(target, workspace)) return true;
+     }
+   }
+   return false;
+ }
+ 
++// Design A3: the deletion equivalents of recursive forced removal — a
++// recursive find with -delete or an -exec rm predicate, an rm fed by xargs
++// whose input stage names outside targets, shred with its remove flag, and
++// rsync-style directory-sync deletion. Each form denies only when its
++// resolved targets leave the workspace AND the platform temp root. The
++// overwrite/truncate class (redirection, truncate, dd, tee, install,
++// mv/cp overwrite, tar extraction) stays mutating-only: the sandbox is the
++// boundary there (documented gap).
++function massDeletionOutside(command, workspace) {
++  for (const group of pipelineGroups(command)) {
++    const stages = splitStages(group);
++    // An upstream stage that names outside operands feeds xargs-built
++    // removal pipelines; the operand list of any head sets that fact.
++    let feedOutside = false;
++    for (const stage of stages) {
++      const list = unwrapCommandTokens(tokens(stage));
++      const head = baseName(list[0] || "").toLowerCase();
++      if (head === "xargs") {
++        const inner = xargsCommand(list);
++        if (inner === null) continue;
++        const innerHead = baseName(inner[0] || "").toLowerCase();
++        const innerTargets = inner.slice(1).filter((t) => !t.startsWith("-"));
++        if (innerHead !== "rm") continue;
++        if (feedOutside) return true;
++        if (innerTargets.some((t) => targetOutsideSafeArea(t, workspace))) return true;
++        // A stdin-fed list is unbounded content: only a list inside the
++        // workspace stays safe. The temp root is a safe deletion area,
++        // but a list FILE there can carry arbitrary outside paths
++        // (security review F4: `xargs rm < /tmp/list`).
++        const redirectAt = list.indexOf("<");
++        if (redirectAt !== -1) {
++          const listPath = list[redirectAt + 1];
++          if (listPath !== undefined && targetOutsideWorkspace(listPath, workspace)) return true;
++        }
++        continue;
++      }
++      if (head === "find") {
++        const paths = findPathOperands(list);
++        if (paths.some((p) => targetOutsideSafeArea(p, workspace))) {
++          if (findHasRemovalPredicate(list)) return true;
++          feedOutside = true;
++        }
++        continue;
++      }
++      if (head === "shred") {
++        if (list.slice(1).some(isShredRemoveFlag)) {
++          const targets = list.slice(1).filter((t) => !t.startsWith("-"));
++          if (targets.some((t) => targetOutsideSafeArea(t, workspace))) return true;
++        }
++        continue;
++      }
++      if (head === "rsync") {
++        if (list.slice(1).some((t) => t === "--delete" || t.startsWith("--delete-"))) {
++          const operands = list.slice(1).filter((t) => !t.startsWith("-"));
++          const dest = operands[operands.length - 1];
++          if (dest !== undefined && targetOutsideSafeArea(dest, workspace)) return true;
++        }
++        continue;
++      }
++      // cat/head/tail dump file CONTENTS into the pipeline: an operand in
++      // the temp root feeds unbounded entries (a worker can write outside
++      // paths into a temp list and pipe them into an xargs removal), so
++      // such a feeder counts as outside even though the temp root itself
++      // is a safe deletion area (review F4).
++      const dumper = head === "cat" || head === "head" || head === "tail";
++      for (const operand of list.slice(1)) {
++        if (operand.startsWith("-")) continue;
++        if (targetOutsideSafeArea(operand, workspace) || (dumper && underPlatformTemp(operand))) {
++          feedOutside = true;
++          break;
++        }
++      }
++    }
++  }
++  return false;
++}
++
++function findPathOperands(list) {
++  const out = [];
++  for (const token of list.slice(1)) {
++    if (token === "(" || token === "!" || token === "-o" || token === "-a" || token === "-not") break;
++    if (token.startsWith("-")) break;
++    if (token.trim()) out.push(token);
++  }
++  return out;
++}
++
++function findHasRemovalPredicate(list) {
++  for (let i = 1; i < list.length; i += 1) {
++    const token = list[i];
++    if (token === "-delete") return true;
++    if (token.startsWith("-exec") || token.startsWith("-ok")) {
++      const cmd = list[i + 1];
++      const inner = baseName(String(cmd || "")).toLowerCase();
++      if (inner === "rm" || inner === "shred") return true;
++    }
++  }
++  return false;
++}
++
++function xargsCommand(list) {
++  const rest = list.slice(1);
++  for (let i = 0; i < rest.length; i += 1) {
++    const token = rest[i];
++    if (["-I", "-n", "-P", "-s", "-E", "-d", "-L"].includes(token)) {
++      i += 1;
++      continue;
++    }
++    if (token === "-0" || token === "-r" || token === "--no-run-if-empty" || token === "--null") {
++      continue;
++    }
++    if (token.startsWith("-")) return null;
++    return rest.slice(i);
++  }
++  return null;
++}
++
++function isShredRemoveFlag(token) {
++  return token === "-u" || token === "--remove" || token.startsWith("--remove=");
++}
++
+ function isShellCommand(head) {
+   return ["sh", "bash", "dash", "zsh", "fish"].includes(head);
+ }
+@@ -1951,8 +2935,11 @@
+   });
+ }
+ 
++// The offending fetch-to-shell head, or null. The token path is primary and
++// keeps its word-boundary fallback regex; raw substring needles do not exist
++// on the bridge side (parity report, divergence D1/D2 anchor case).
+ function curlToShell(command, depth = 0) {
+-  if (depth > 4) return false;
++  if (depth > 4) return null;
+   let sawFetch = false;
+   for (const segment of splitSegments(command)) {
+     const unwrapped = unwrapCommandTokens(tokens(segment));
+@@ -1963,19 +2950,22 @@
+       continue;
+     }
+     if (isShellCommand(head)) {
+-      if (sawFetch) return true;
++      if (sawFetch) return { head };
+       // `sh <(curl ...)` puts the shell before the fetch, so a shell
+       // segment's nested substitutions must be inspected too.
+       for (const sub of extractSubstitutions(segment)) {
+-        if (commandFetches(sub) || curlToShell(sub, depth + 1)) return true;
++        const hit = commandFetches(sub) ? { head } : curlToShell(sub, depth + 1);
++        if (hit) return hit;
+       }
+     }
+   }
+   const lower = command.toLowerCase();
+-  if (!lower.includes("|")) return false;
++  if (!lower.includes("|")) return null;
+   const fetch = lower.includes("curl") || lower.includes("wget");
+-  const shell = /\|\s*(?:sudo\s+)?(?:ba|da|z|fi)?sh\b/.test(lower);
+-  return fetch && shell;
++  const shell = /\|\s*(?:(?:sudo|setsid)\s+)*(?:ba|da|z|fi)?sh\b/.test(lower);
++  if (!fetch || !shell) return null;
++  const match = lower.match(/\|\s*(?:(?:sudo|setsid)\s+)*(?:[a-z/._-]*\/)?((?:ba|da|z|fi)?sh)\b/);
++  return { head: match ? match[1] : "sh" };
+ }
+ 
+ function readOnlyShell(command) {
+@@ -2117,10 +3107,25 @@
+       "stat",
+       "file",
+       "cd",
++      // Parity divergence D3 (design A): the inspection commands Rust
++      // already recognizes (src/workflow.rs:1639-1641).
++      "od",
++      "hexdump",
++      "strings",
++      "sha256sum",
++      "md5sum",
++      "b2sum",
++      "shasum",
+     ].includes(head)
+   ) {
+     return true;
+   }
++  // `xxd in.bin out.hex` writes the second operand; `unzip -l/-p` and
++  // `tar -t` are listings, extraction is not. Mirrors the Rust forms at
++  // src/workflow.rs:1666-1800.
++  if (head === "xxd") return readOnlyXxd(segment, list);
++  if (head === "unzip") return readOnlyUnzip(list);
++  if (head === "tar") return readOnlyTar(list);
+   if (head === "echo" || head === "printf") return !printsSecretEnv(segment);
+   if (head === "sed") return readOnlySed(list);
+   if (head === "command") {
+@@ -2151,6 +3156,111 @@
+   return false;
+ }
+ 
++// Port of the Rust read_only_xxd guard (src/workflow.rs:1672-1726): the
++// first file operand is input and the second is output, and operands only
++// count when shell expansion cannot change how the utility sees them.
++function readOnlyXxd(segment, list) {
++  const scanner = new QuoteScanner();
++  let index = 0;
++  let wordStarted = false;
++  let wordHasText = false;
++  while (index < segment.length) {
++    const ch = segment[index];
++    const { ctx, origin, next } = scanner.step(segment, index);
++    if (ctx === "plain" && /\s/.test(ch)) {
++      if ((ch !== " " && ch !== "\t") || (wordStarted && !wordHasText)) return false;
++      wordStarted = false;
++      wordHasText = false;
++    } else if (ctx === "plain" && ["$", "*", "?", "[", "{", "~"].includes(ch)) {
++      return false;
++    } else if (ctx === "double" && ch === "$") {
++      return false;
++    } else if (ctx === "escaped" && origin !== null && ch === "\n") {
++      return false;
++    } else if (ctx === "syntax") {
++      wordStarted = true;
++    } else {
++      wordStarted = true;
++      wordHasText = true;
++    }
++    index = next;
++  }
++  if (wordStarted && !wordHasText) return false;
++
++  const args = list.slice(1);
++  for (let i = 0; i < args.length; i += 1) {
++    const arg = args[i];
++    if (["-a", "-b", "-C", "-E", "-e", "-h", "-i", "-p", "-ps", "-r", "-u", "-v"].includes(arg)) {
++      continue;
++    }
++    if (["-c", "-g", "-l", "-n", "-o", "-R", "-s"].includes(arg)) {
++      i += 1;
++      if (i >= args.length) return false;
++      continue;
++    }
++    if (arg === "-") return i + 1 === args.length;
++    if (!arg.startsWith("-")) return i + 1 === args.length;
++    if (/^-[cglos][0-9+-]/.test(arg)) continue;
++    return false;
++  }
++  return true;
++}
++
++// Port of the Rust read_only_unzip (src/workflow.rs:1734-1755): only listing
++// (`-l`) and stdout (`-p`) forms are inspections; `-d` extraction, overwrite,
++// and password options stay mutating.
++function readOnlyUnzip(list) {
++  let listsOrPrints = false;
++  for (let i = 1; i < list.length; i += 1) {
++    const token = list[i];
++    if (!token.startsWith("-")) continue;
++    const flags = token.slice(1);
++    if (flags.length === 0 || flags.startsWith("-")) return false;
++    for (const flag of flags) {
++      if (flag === "l" || flag === "p") listsOrPrints = true;
++      else if (flag === "q") continue;
++      else return false;
++    }
++  }
++  return listsOrPrints;
++}
++
++// Port of the Rust read_only_tar (src/workflow.rs:1762-1800): `-t`/`--list`
++// reads an archive; extraction, creation, append, and update write, while
++// `-O`/`--to-stdout` keeps the extraction on stdout.
++function readOnlyTar(list) {
++  let lists = false;
++  for (let index = 1; index < list.length; index += 1) {
++    const token = list[index];
++    if (token.startsWith("--")) {
++      const name = token.slice(2).split("=")[0];
++      if (name === "list") lists = true;
++      else if (
++        ["file", "gzip", "bzip2", "xz", "zstd", "verbose", "to-stdout", "no-recursion", "absolute-names"].includes(name)
++      ) {
++        if (name === "file" && !token.includes("=")) index += 1;
++      } else return false;
++    } else if (token.startsWith("-")) {
++      const flags = token.slice(1);
++      if (flags.length === 0) return false;
++      for (const flag of flags) {
++        if (flag === "t") lists = true;
++        else if (["f", "v", "z", "j", "J", "O"].includes(flag)) continue;
++        else return false;
++      }
++    } else if (index === 1 && /^[a-zA-Z]+$/.test(token)) {
++      // Old-style bundle before the first operand: `tar tf a.tar.gz` is a
++      // listing, `tar xf a.tar` is not.
++      for (const flag of token) {
++        if (flag === "t") lists = true;
++        else if (["f", "v", "z", "j", "J", "O"].includes(flag)) continue;
++        else return false;
++      }
++    }
++  }
++  return lists;
++}
++
+ function readOnlyCargo(list) {
+   let index = 1;
+   while (index < list.length) {

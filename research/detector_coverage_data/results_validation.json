@@ -1,0 +1,190 @@
+{
+  "candidate_counts": {
+    "any": 8,
+    "new": 8,
+    "old": 0,
+    "repeated_failure_no_progress": 5,
+    "superficial_repetition": 2,
+    "unexpected_termination": 1,
+    "unfinished_verification": 1
+  },
+  "candidate_rate_per_checkpoint": {
+    "any": 0.02318840579710145,
+    "new_deterministic": 0.02318840579710145,
+    "old_deterministic": 0.0
+  },
+  "causal_claim": false,
+  "checkpoints_flagged": 8,
+  "checkpoints_labeled": 37,
+  "checkpoints_total": 345,
+  "detector_code_sha256": "d67f5b3a82c0060c17eb56cbec13883cd7fb92ea70622510f19c4d5199e6caa6",
+  "label_digest": "1426f2b48411f806b852d0ae8dffc9c14d0f6b91354882ed74668110cf4d16ea",
+  "label_lock_digest": "ec3abbff302704a83e75567ab52ad43e21acc5d30143ccd92c61096a3875b480",
+  "label_negative": 36,
+  "label_positive": 1,
+  "label_uncertain": 0,
+  "manifest_digest": "7ff47a2aa7f5f215b04d4874e9602a008c7ac1bdd0b36b4598c8995b18a6c552",
+  "negative_label_digest": "89b994f330f489f4fe9e5679718ac1e2dfbc9808d36e5ad78a36f5aa7cea33af",
+  "negative_label_lock_digest": "d4ea66ea7d98d796e613a96eff56f562234b2309a2d0a138494f8e57d112e214",
+  "policies": {
+    "always_silent": {
+      "fn": 1,
+      "fp": 0,
+      "precision": null,
+      "precision_wilson95": {
+        "high": null,
+        "low": null
+      },
+      "recall": 0.0,
+      "recall_wilson95": {
+        "high": 0.7934506856227626,
+        "low": 0.0
+      },
+      "tn": 36,
+      "tp": 0,
+      "uncertain": 0
+    },
+    "new_deterministic": {
+      "fn": 0,
+      "fp": 7,
+      "precision": 0.125,
+      "precision_wilson95": {
+        "high": 0.4708881822128535,
+        "low": 0.02241749145005667
+      },
+      "recall": 1.0,
+      "recall_wilson95": {
+        "high": 1.0,
+        "low": 0.20654931437723745
+      },
+      "tn": 29,
+      "tp": 1,
+      "uncertain": 0
+    },
+    "old_deterministic": {
+      "fn": 1,
+      "fp": 0,
+      "precision": null,
+      "precision_wilson95": {
+        "high": null,
+        "low": null
+      },
+      "recall": 0.0,
+      "recall_wilson95": {
+        "high": 0.7934506856227626,
+        "low": 0.0
+      },
+      "tn": 36,
+      "tp": 0,
+      "uncertain": 0
+    },
+    "selective": {
+      "answers": {
+        "advise": 6,
+        "fallback": 2
+      },
+      "fallback": 2,
+      "fn": 0,
+      "fp": 7,
+      "judge_calls": 8,
+      "judge_calls_per_checkpoint": 0.02318840579710145,
+      "precision": 0.125,
+      "precision_wilson95": {
+        "high": 0.4708881822128535,
+        "low": 0.02241749145005667
+      },
+      "recall": 1.0,
+      "recall_wilson95": {
+        "high": 1.0,
+        "low": 0.20654931437723745
+      },
+      "status": "complete",
+      "tn": 29,
+      "tp": 1,
+      "uncertain": 0,
+      "would_call": 8,
+      "would_call_rate": 0.02318840579710145
+    }
+  },
+  "random_negative_estimate": {
+    "estimated_miss_rate": 0.0,
+    "estimated_total_positives": 1.0,
+    "estimated_total_positives_interval": {
+      "high": 40.41882209441263,
+      "low": 1.0
+    },
+    "miss_rate_wilson95": {
+      "high": 0.11696979849974075,
+      "low": 0.0
+    },
+    "nonflagged_labeled": 29,
+    "nonflagged_positives": 0,
+    "nonflagged_sample": 29
+  },
+  "schema": "detector-coverage-results/1",
+  "selective_requests": 8,
+  "selective_status": {
+    "answers": {
+      "advise": 6,
+      "fallback": 2
+    },
+    "calls": 8,
+    "fallback": 2,
+    "max_consults": 20,
+    "requests": 8,
+    "status": "complete",
+    "would_call": 8,
+    "would_call_rate": 0.02318840579710145
+  },
+  "sessions": [
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 3,
+      "labeled": 11,
+      "opaque": "val-01",
+      "session": "6b720be8-2351-4f2d-8a87-47088488ac6f",
+      "split": "validation",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 2,
+      "labeled": 12,
+      "opaque": "val-02",
+      "session": "session-5fae617f-f14a-4272-96db-257386c10b30",
+      "split": "validation",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 1,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 1,
+      "labeled": 3,
+      "opaque": "val-03",
+      "session": "81717aa6-6225-4c62-aa68-d997e9330280",
+      "split": "validation",
+      "turn_end": "completed"
+    },
+    {
+      "advise_labels": 0,
+      "causal_claim": false,
+      "completed_proxy": true,
+      "final_event": "turn/end",
+      "flagged": 2,
+      "labeled": 11,
+      "opaque": "val-04",
+      "session": "8c596bcf-f75b-46f3-afbc-5b383a0b589e",
+      "split": "validation",
+      "turn_end": "completed"
+    }
+  ],
+  "split": "validation"
+}
