@@ -13,7 +13,7 @@ tarball="target/release/$name.tar.gz"
 
 cargo build --release --locked
 
-rm -rf "$stage" "$tarball"
+rm -rf "$stage" "$tarball" "$assets"
 mkdir -p "$stage/bin" "$stage/lib/dsh-jev" "$stage/config" "$stage/share/doc/jev-proxy" "$assets"
 chmod 0755 "$stage" "$stage/bin" "$stage/lib" "$stage/lib/dsh-jev" "$stage/config" \
     "$stage/share" "$stage/share/doc" "$stage/share/doc/jev-proxy"

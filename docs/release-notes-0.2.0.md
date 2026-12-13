@@ -97,7 +97,7 @@ installed `dsh-jev --check` against the real configuration.
 - Every final verdict in the series was `incomplete`; one optimal
   submission received four missing labels. The alarm did not
   discriminate correct from incorrect submissions in this sample.
-- The offline detector replay found 4 TP, 1 FP, 1 FN and 104 TN on 110
+- A local offline detector replay (private journals, not a tracked artifact) found 4 TP, 1 FP, 1 FN and 104 TN on 110
   scored checkpoints, but 0 of 2 labeled positives on the curated
   held-out windows.
 - Diagnostic checkpoints contain owner goal/requirements/plan text. Their

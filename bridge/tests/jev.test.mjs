@@ -1438,6 +1438,11 @@ test("scope headers match on hooks and worker requests and stay off legacy calls
 test("verification reminders distinguish missing, failed, and tasks without a check", async () => {
   assert.equal(verificationKind("cargo test --help", 0), null);
   assert.equal(verificationKind("cargo test | tee out", 1), null);
+  assert.equal(verificationKind("cargo test 2>&1", 0), "passed");
+  assert.equal(verificationKind("cargo test 2>&1 | tail", 0), null);
+  assert.equal(verificationKind("cargo test > log", 0), null);
+  assert.equal(verificationKind("go test -list ./...", 0), null);
+  assert.equal(verificationKind("npm test -- --listTests", 0), null);
   assert.equal(verificationKind("echo 'cargo test'", 0), null);
   assert.equal(verificationKind("git status && cargo test", 1), "failed");
   assert.equal(verificationKind("node verify.mjs", 0), "passed");
@@ -2201,4 +2206,18 @@ test("a failed non-writer and a short read-only flag keep earlier proof", async 
   await run("bash", { command: "rustfmt --emit stdout src/lib.rs" }, "fn main() {}", { exitCode: 0 });
   await stop();
   assert.ok(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.some((e) => /all green/.test(e.text)));
+});
+
+test("a plain 2>&1 verifier proves, a piped one does not", async (t) => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass", items: [] });
+  await step("Run with merged output");
+  await run("bash", { command: "cargo test 2>&1" }, "all green", { exitCode: 0 });
+  await stop();
+  assert.ok(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.some((e) => /all green/.test(e.text)));
+
+  await step("Run through a pipe");
+  await run("bash", { command: "cargo test 2>&1 | tail" }, "all green", { exitCode: 0 });
+  await stop();
+  assert.equal(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.length, 0);
 });

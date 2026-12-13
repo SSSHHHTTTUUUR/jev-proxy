@@ -20,8 +20,8 @@ per-turn judging off and `typesafe/jev-1.14` via OpenRouter.
 | Installed path relative to home | SHA-256 prefix |
 | --- | --- |
 | `.local/bin/dsh-jev` | `1e28d2985afbcfd1` |
-| `.local/lib/dsh-jev/jev-proxy` | `2b98996fd70eac1c` |
-| `.local/lib/dsh-jev/jev-bridge.mjs` | `2664016c6a3cd194` |
+| `.local/lib/dsh-jev/jev-proxy` | `cd0d5ba9ff004025` |
+| `.local/lib/dsh-jev/jev-bridge.mjs` | `31daf9f80a851014` |
 | `.local/lib/dsh-jev/jev-evidence.mjs` | `89242548cad7fc67` |
 | `.local/lib/dsh-jev/jev-progress.mjs` | `53ac885fb74068c2` |
 
@@ -61,10 +61,12 @@ series requested reasoning effort none at the same cap and temperature
 and dimensions. Followup and confirmation use fresh seeds, a per-criterion
 checker report in both arms and explicit `jev_acceptance` on the draft in
 the advisory arm. Only confirmation used the bridge/evidence hashes installed when it
-ran (`6b599062…` and `9b1795de…`). The 0.2.0 bridge/evidence selection,
+ran (`6b599062…` and `9b1795de…`). The 0.2.0/0.2.1 bridge/evidence selection,
 failed-check reservation and head+tail excerpt changes are post-experiment;
 no series measured them. Earlier rows record their own runtime hashes. No
-series is pooled with another for outcome estimation.
+series is pooled with another for outcome estimation. 0.2.1 changes only
+proof parsing (`2>&1`, list-only test flags); it does not change the
+supervision policy, model route or experiment data.
 
 | Series | Solved baseline → advisory | Wins / losses | Exact p | Seconds baseline → advisory | Change | Final TP / FP | Jev USD |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -122,7 +124,7 @@ and usage, without model text or credentials.
 
 ## Offline evidence and regression
 
-* The journal replay reproduced 4 TP, 1 FP, 1 FN and 104 TN on 110 scored
+* A local journal replay (not a tracked artifact) reproduced 4 TP, 1 FP, 1 FN and 104 TN on 110 scored
   checkpoints, excluding three uncertain labels. Precision and recall
   were each 80% (95% Wilson 37.6–96.4%). The validation subset had only
   one positive and 36 negatives. The new accessibility heuristic preserved
@@ -142,7 +144,7 @@ and usage, without model text or credentials.
   yielded unavailable and preserved worker completion. A healthy rerun
   passed. The policy and approval probes retained deterministic denials.
 * Rust 1.91.0 passed fmt, Clippy, release build and 222 tests. CI pins
-  1.95.0, unavailable locally. Node 22.23.4 passed 80 tests; the optional
+  1.95.0, unavailable locally. Node 22.23.4 passed 81 tests; the optional
   patch roundtrip skips when the host dsh-tui `yaml` package is absent.
   Python 3.15 ran 206 tests: 203 passed and 3 skipped host/historical checks without
   the private journals or `JEV_VERIFY_SEMANTIC_DATA`. The review wrapper

@@ -256,7 +256,7 @@ install -Dm600 bridge/home/tea/config/dsh/jev-progress.mjs ~/.local/lib/dsh-jev/
 test -e ~/.config/dsh/jev.toml || install -Dm600 config.example.toml ~/.config/dsh/jev.toml
 ```
 
-Review the config and provide the API keys described above. `scripts/package-release.sh 0.2.0` builds the release tarball, individual assets and `SHA256SUMS` under `target/release/`.
+Review the config and provide the API keys described above. `scripts/package-release.sh 0.2.1` builds the release tarball, individual assets and `SHA256SUMS` under `target/release/`.
 
 GitHub Actions runs formatting, Clippy, Rust tests, Node bridge and research tests, a release build, the launcher fixture, the shell wrapper's fake-CLI tests, and the Python 3.15 research suite on Ubuntu for pushes and pull requests.
 

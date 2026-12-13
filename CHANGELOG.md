@@ -4,6 +4,22 @@ All notable changes to `jev-proxy` and the `dsh-jev` launcher are recorded
 here. Versions follow semantic versioning. `scripts/opencode-review` has an
 independent interface version and is not coupled to this number.
 
+## 0.2.1 — 2026-12-13
+
+### Fixed
+
+- A plain `cargo test 2>&1` is a verifier: `2>&1` is stripped before the
+  `&&` scan instead of being read as a background separator. A piped or
+  redirected verifier remains non-proof and still clears earlier positives
+  on failure.
+- `go test -list` and `npm test -- --listTests` no longer count as passing
+  checks; they list tests without executing them.
+
+### Release
+
+- Package `jev-proxy-v0.2.1-linux-x86_64.tar.gz`, individual assets and
+  `SHA256SUMS`; install files and the launcher are unchanged in layout.
+
 ## 0.2.0 — 2026-12-13
 
 ### Added

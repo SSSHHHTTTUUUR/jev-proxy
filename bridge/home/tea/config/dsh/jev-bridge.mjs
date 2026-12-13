@@ -3837,9 +3837,10 @@ function failureInvalidates(command, failed) {
 }
 
 function containsVerifier(command) {
-  const parts = andParts(command);
-  if (parts) return parts.some((part) => segmentVerifier(stripSinkRedirects(part), 0));
-  for (const group of pipelineGroups(command)) {
+  const cleaned = stripSinkRedirects(command);
+  const parts = andParts(cleaned);
+  if (parts) return parts.some((part) => segmentVerifier(part, 0));
+  for (const group of pipelineGroups(cleaned)) {
     for (const stage of splitStages(group)) {
       if (segmentVerifier(stripSinkRedirects(stage), 0)) return true;
     }
@@ -3850,7 +3851,7 @@ function containsVerifier(command) {
 export function verificationKind(command, exitCode) {
   if (typeof exitCode !== "number" || !Number.isInteger(exitCode)) return null;
   if (hasShellSubstitution(command)) return null;
-  const parts = andParts(command);
+  const parts = andParts(stripSinkRedirects(command));
   if (!parts || parts.length === 0) return null;
   let saw = false;
   for (const rawPart of parts) {
@@ -3920,8 +3921,12 @@ function segmentVerifier(segment, depth) {
   }
   if (head === "check-local.sh") return true;
   if ((head === "npm" || head === "pnpm" || head === "yarn") &&
-      (list[1] === "test" || (list[1] === "run" && ["test", "check"].includes(list[2])))) return true;
-  if (head === "go" && list[1] === "test") return true;
+      (list[1] === "test" || (list[1] === "run" && ["test", "check"].includes(list[2])))) {
+    return !list.some((token) => token === "--listTests" || token === "--list-tests");
+  }
+  if (head === "go" && list[1] === "test") {
+    return !list.some((token) => token === "-list" || token === "--list");
+  }
   if (head === "make" && ["test", "check"].includes(list[1])) return true;
   if (head === "python" || head === "python3") {
     if (list[1] !== "-m") return false;
