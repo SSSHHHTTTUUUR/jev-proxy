@@ -244,6 +244,12 @@ impl ProxyApp {
             .route("/jev/course-check", post(jev_course_check))
             .route("/jev/reaim", post(jev_reaim))
             .route("/jev/consult", post(jev_consult))
+            // The decoded schema cap is about 121 KiB. JSON escaping can
+            // nearly double it, so keep a bounded guard above the schema.
+            .route(
+                "/jev/diagnose",
+                post(jev_diagnose).layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
+            )
             .route("/jev/text-review", post(jev_text_review))
             .route("/jev/anti-slop", post(jev_anti_slop))
             .route("/jev/post-execute", post(jev_post_execute))
@@ -1130,10 +1136,109 @@ struct LogLine<'a> {
     fallback: Option<&'a str>,
 }
 
+fn diagnostics_enabled(settings: &Settings) -> bool {
+    settings.automatic_diagnostics && settings.workflow_mode == crate::WorkflowMode::Advisory
+}
+
+// Diagnostic decisions never enter the authorization path or overwrite workflow approvals.
+async fn jev_diagnose(
+    app: ProxyApp,
+    headers: HeaderMap,
+    Json(input): Json<Value>,
+) -> axum::response::Response {
+    let inner = &app.inner;
+    let settings = &inner.settings;
+    if !diagnostics_enabled(settings)
+        || settings
+            .control_token
+            .as_ref()
+            .is_some_and(|expected| !control_authorized(&headers, expected))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if inner.session_id.is_empty() || inner.agent_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "diagnostics require a scoped agent",
+        )
+            .into_response();
+    }
+    let input = match crate::diagnostics::Input::parse(input) {
+        Ok(input) => input,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
+    let kind = input.kind().to_owned();
+    let count = input.observations();
+    let start = std::time::Instant::now();
+    let (bypass, epoch) = {
+        let state = lock(&inner.state);
+        (state.workflow.bypass, state.workflow.epoch)
+    };
+    let disabled = || json!({"status":"disabled","summary":"Diagnostics disabled or task reset"});
+    let mut result = if bypass {
+        disabled()
+    } else {
+        match tokio::time::timeout(
+            settings.judge_timeout,
+            crate::diagnostics::judge(&inner.egress, settings, input),
+        )
+        .await
+        {
+            Ok(Ok(value)) => value,
+            Ok(Err(_)) => {
+                json!({"status":"unavailable","summary":"Invalid or unavailable diagnostic response"})
+            }
+            Err(_) => json!({"status":"unavailable","summary":"Diagnostic timeout"}),
+        }
+    };
+    {
+        let state = lock(&inner.state);
+        if state.workflow.bypass || state.workflow.epoch != epoch {
+            result = disabled();
+        }
+    }
+    let status = result["status"].as_str().unwrap_or("unavailable");
+    // Keep individual outcomes auditable without recording user text or tool output.
+    let items = result["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["status"].as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let classification = result["classification"].as_str().unwrap_or("-");
+    let detail = format!(
+        "elapsed_ms={} observations={count} class={classification} items=[{items}]",
+        start.elapsed().as_millis()
+    );
+    log_hook(
+        &app,
+        "diagnostic",
+        &kind,
+        status,
+        "diagnostic",
+        status,
+        if status == "disabled" {
+            "local"
+        } else {
+            "judge"
+        },
+        &detail,
+        "",
+        "",
+        0.0,
+        0.0,
+        0.0,
+        VerdictFields::default(),
+    );
+    Json(result).into_response()
+}
+
 async fn jev_config(app: ProxyApp) -> impl IntoResponse {
     Json(json!({
         "mode": app.inner.settings.mode.to_string(),
         "workflow_mode": app.inner.settings.workflow_mode.to_string(),
+        "automatic_diagnostics": diagnostics_enabled(&app.inner.settings),
         "per_turn_judge": app.inner.settings.per_turn_judge,
         "enable_consult_tool": app.inner.settings.enable_consult_tool,
         "enable_doc_tools": app.inner.settings.enable_doc_tools,

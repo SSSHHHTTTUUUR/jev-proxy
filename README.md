@@ -2,7 +2,7 @@
 
 Local loopback proxy between [dsh-tui](https://github.com/deepseek-ai/deepseek-harness) and [OpenCode Go](https://opencode.ai). A separate judge, [Jev](https://openrouter.ai/docs/guides/community/jev) (`jev-1.14` on OpenCode Go by default), reviews discrete decision points. The default `decisions_route = "opencode-go"` uses the System One path `/inference/go/systemone/v1/systemone` on the worker origin with `OPENCODE_GO_API_KEY`. The legacy `decisions_route = "openrouter"` uses `typesafe/jev-1.14` and the OpenRouter alpha endpoint. The shape of those checkpoints follows [jevstice](https://github.com/veschin/jevstice): a typed verdict beside the worker when the worker asks for one, not a second copy of the transcript.
 
-Per-turn background judging is **off by default** (`per_turn_judge = false`): worker chat/SSE requests stream straight through without waiting for a background judge. Jev is called only by the discrete `jev_*` tools and by the workflow gates. Deterministic safety blocks stay on in every mode: exact `loop_repeat` enforcement, policy hits, and the `expected_worker_model` one-shot warning. A final assistant `stop` is never replaced with a synthetic correction, in any mode. Set `per_turn_judge = true` to restore the old always-on judge beside the stream.
+Per-turn background judging is **off by default** (`per_turn_judge = false`): worker chat/SSE requests stream straight through without waiting for a background judge. By default Jev is called by the discrete `jev_*` tools and workflow gates. Automatic advisory diagnostics are a separate opt-in. Deterministic safety blocks stay on in every mode: exact `loop_repeat` enforcement, policy hits, and the `expected_worker_model` one-shot warning. A final assistant `stop` is never replaced with a synthetic correction, in any mode. Set `per_turn_judge = true` to restore the old always-on judge beside the stream.
 
 DSH talks to an OpenAI-compatible base URL, and the proxy calls Jev. The installed tool inventory, runtime checks, and pilot analysis are in the [tool architecture audit](docs/tool-architecture-audit.md). The earlier [architecture audit](docs/audit.md) records the historical baseline.
 
@@ -50,6 +50,56 @@ The `advisory` and `enforce` reactions to judge verdicts apply to the per-turn j
 
 Policy checks look at the arguments of tools that actually read, write, search, or execute (`bash`/`shell`, `read`, `edit`/`write`/`apply_patch`, `grep`/`glob`, `read_image`, and similar): `*-api-key` / `*_api_key` paths, `.ssh/`, `/etc/sing-box`, `rm -rf /`, and `curl` piped to a shell. Supervisor (`jev_*`) and UI/planning tools (`todo_write`, `ask_user_question`, `exit_plan_mode`) are never scanned, so prose in requirements, plans, or notes that merely mentions those paths does not block a turn. A judge outage is `unavailable` and does not stop the worker. One judge call is in flight for turn checkpoints; a busy judge is skipped.
 
+## Automatic DSH diagnostics
+
+Install both `jev-bridge.mjs` and its sibling `jev-progress.mjs` from
+`bridge/home/tea/config/dsh/` in the launcher runtime directory. Keep both
+owner-writable only. To opt in on the next launch, set these in `jev.toml`:
+
+```toml
+workflow_mode = "advisory"
+automatic_diagnostics = true
+per_turn_judge = false
+```
+
+This leaves `mode`, safety checks and approvals independent. Old configs
+default to automatic diagnostics off. The bridge submits the main user's
+goal for parallel classification on the configured Decisions route and
+requirements/plan extraction on the worker route. Selected redacted
+observations and task text go to Decisions, which may be a different
+provider. Redaction is best effort. Use `/jev off` before sensitive tasks.
+`/jev reset` forgets the current diagnostic task. State lives in memory.
+A new user turn starts a new task. Steering within a turn amends the goal.
+
+The bridge reviews the proposed plan against each requirement and rechecks
+an explicit worker plan. Repeated failures, unchanged probes and recurring
+image hashes can request a course check. Only an advisory verdict can
+produce a course notice. The bridge also checks the outcome at turn stop.
+Headless waits for settlement, while TUI runs this in the background.
+Use `/jev status` for progress, per-item results and evidence IDs. An
+outage, a truncated goal, a missing obligation or a failed check cannot
+supply positive evidence. The automatic path never rewrites final messages
+or grants permission. Only a successful observation on the current revision
+can be cited, one per item from at most 12 recent results. Image hashes
+indicate repetition only. The judge still decides whether the cited text
+actually demonstrates a requirement.
+
+The scoped `POST /jev/diagnose` route uses the configured control token.
+The tools `jev_acceptance`, `jev_fact_check`, `jev_review`, `jev_context`
+and `jev_search_relevance` reuse this task. Pass claims or candidates in
+`items`. Tool arguments cannot add proof. The verdict log records
+`hook=diagnostic`, the checkpoint, status, duration, number of observations
+and item statuses without storing observation text in these rows.
+
+For local comparison, run `python -B research/replay_bridge_progress.py`
+with the original journals. This measures checkpoint selection only.
+`node eval/runtime_probe.mjs <proxy> <bridge> <dsh> --diagnostics` exercises
+a real headless host with loopback worker and decision fixtures. Use
+`--course` to check delivery of a correction after repeated failed reads,
+`--missing-evidence` to require an incomplete result or `--baseline` for
+a workflow-off comparison. An optional final path to `dst` exercises
+its native DSH passthrough with the diagnostic fixtures.
+
 ## Active steering
 
 `dsh-jev` loads `jev-bridge.mjs`, which calls `/jev/config`, `/jev/pre-execute`, `/jev/post-execute`, `/jev/control`, and the discrete `jev_*` endpoints below. They do not probe sing-box, so a judge outage does not crash the session. Hard blocks never call the judge.
@@ -58,7 +108,7 @@ Set `workflow_mode = "staged"` to require approval for complex tasks (Idle → R
 
 | Route | Role |
 | --- | --- |
-| `GET /jev/config` | `mode`, `workflow_mode`, `per_turn_judge`, `enable_consult_tool`, `enable_doc_tools`. |
+| `GET /jev/config` | `mode`, `workflow_mode`, `automatic_diagnostics`, `per_turn_judge`, `enable_consult_tool`, `enable_doc_tools`. |
 | `POST /jev/pre-execute` | Bridge hook: hard safety denials (shell & FS/search paths) and staged write locks. |
 | `POST /jev/post-execute` | Bridge hook: dirty/verified tracking, stop-escalation steering, and course-check nudges. |
 | `POST /jev/control` | `/jev on \| off \| status \| reset` workflow and session control. |

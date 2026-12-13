@@ -4,6 +4,7 @@
 //! error: nothing in this crate dials an origin directly.
 
 mod config;
+mod diagnostics;
 mod egress;
 mod enforce;
 mod http;

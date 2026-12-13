@@ -54,6 +54,9 @@ def build_home(base, record):
     runtime.mkdir(parents=True)
     shutil.copy2(os.environ["REAL_PROXY"], runtime / "jev-proxy")
     shutil.copy2(os.environ["REAL_BRIDGE"], runtime / "jev-bridge.mjs")
+    for name in ("jev-progress.mjs", "jev-evidence.mjs"):
+        shutil.copy2(Path(os.environ["REAL_BRIDGE"]).with_name(name), runtime / name)
+        os.chmod(runtime / name, 0o600)
     os.chmod(runtime / "jev-proxy", 0o700)
     os.chmod(runtime / "jev-bridge.mjs", 0o600)
     bin_dir = home / ".local" / "bin"
@@ -66,7 +69,7 @@ def build_home(base, record):
 
 
 def run_launcher(home, args):
-    env = dict(os.environ)
+    env = {"PATH": os.environ["PATH"]}
     env.update(
         HOME=str(home),
         RECORD_FILE=os.environ["RECORD_FILE"],
@@ -106,6 +109,7 @@ def main():
         env = read_env(record)
         check("headless HOME substituted", env.get("HOME") == str(tui_home))
         check("headless DSH_HOME isolated", env.get("DSH_HOME") == str(tui_home / ".dsh"))
+        check("persistent diagnostics outside scratch", env.get("DSH_JEV_DIAGNOSTIC_DIR") == str(tui_home.parent / "diagnostics"))
         check("synthetic worker token present", env.get(LOCALVAR) == "jev-proxy-local")
         check("real worker key absent", GOVAR not in env)
         check("XDG cache redirected", env.get("XDG_CACHE_HOME", "").endswith("/scratch/cache"))
@@ -136,6 +140,18 @@ def main():
         result = run_launcher(home, ["--profile", "headless", "probe"])
         check("hardening rejects other-writable bridge", result.returncode != 0 and "writable beyond its owner" in result.stderr)
         bridge.chmod(mode)
+
+        detector = bridge.with_name("jev-progress.mjs")
+        detector.chmod(mode | stat.S_IWGRP)
+        result = run_launcher(home, ["--check"])
+        check("rejects group-writable detector", result.returncode != 0 and "progress detector" in result.stderr)
+        detector.chmod(mode)
+
+        evidence = bridge.with_name("jev-evidence.mjs")
+        evidence.chmod(mode | stat.S_IWGRP)
+        result = run_launcher(home, ["--check"])
+        check("rejects group-writable evidence manager", result.returncode != 0 and "evidence manager" in result.stderr)
+        evidence.chmod(mode)
 
         result = run_launcher(home, ["--check"])
         check("check exits 0", result.returncode == 0, result.stderr[-400:])

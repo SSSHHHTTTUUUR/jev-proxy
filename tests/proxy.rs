@@ -4603,3 +4603,146 @@ async fn forward_one(mut client: tokio::net::TcpStream) -> std::io::Result<()> {
     let _ = tokio::io::copy(&mut origin, &mut client).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn diagnostics_are_opt_in_scoped_and_never_grant_authority() {
+    let proxy = format!("http://127.0.0.1:{}", closed_port().await);
+    let mut settings = Settings::for_test(&proxy, "http://worker.invalid", Mode::Enforce);
+    let log = verdict_path("diagnostic-control");
+    settings.verdicts_path = log.clone();
+    settings.control_token = Some("fixture".into());
+    let client = direct_client();
+    let task = serde_json::json!({"kind":"triage","goal":"private observation"});
+    let scoped = |base: &str, path: &str| {
+        client
+            .post(format!("{base}/jev/{path}"))
+            .header("x-jev-session", "session")
+            .header("x-jev-agent", "main")
+            .header("x-jev-control-token", "fixture")
+    };
+    let legacy = serve(settings.clone()).await;
+    assert_eq!(
+        scoped(&legacy, "diagnose")
+            .json(&task)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    settings.workflow_mode = WorkflowMode::Advisory;
+    settings.automatic_diagnostics = true;
+    let app = serve(settings).await;
+    let config: serde_json::Value = client
+        .get(format!("{app}/jev/config"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(config["automatic_diagnostics"], true);
+    assert_eq!(config["per_turn_judge"], false);
+    let url = format!("{app}/jev/diagnose");
+    assert_eq!(
+        client.post(&url).json(&task).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(&url)
+            .header("x-jev-control-token", "fixture")
+            .json(&task)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        scoped(&app, "diagnose")
+            .json(&serde_json::json!({"kind":"approve","goal":"x"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    for command in ["off", "on"] {
+        let control: serde_json::Value = scoped(&app, "control")
+            .json(&serde_json::json!({"command":command}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(control["command"], command);
+        let result: serde_json::Value = scoped(&app, "diagnose")
+            .json(&task)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            result["status"],
+            if command == "off" {
+                "disabled"
+            } else {
+                "unavailable"
+            }
+        );
+        assert!(result.get("approved").is_none());
+    }
+    let rows = wait_for_verdicts(&log, 2).await;
+    assert_eq!(rows[0]["action"], "disabled");
+    assert_eq!(rows[1]["action"], "unavailable");
+    assert_eq!(rows[1]["checkpoint"], "triage");
+    assert!(!std::fs::read_to_string(&log)
+        .unwrap()
+        .contains("private observation"));
+    std::fs::remove_dir_all(log.parent().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn diagnostic_route_accepts_the_bounded_maximum_body() {
+    let proxy = format!("http://127.0.0.1:{}", closed_port().await);
+    let mut settings = Settings::for_test(&proxy, "http://worker.invalid", Mode::Enforce);
+    settings.workflow_mode = WorkflowMode::Advisory;
+    settings.automatic_diagnostics = true;
+    settings.control_token = Some("fixture".into());
+    let app = serve(settings).await;
+    let task = serde_json::json!({
+        "kind": "review",
+        "goal": "g".repeat(8000),
+        "context": "c".repeat(4000),
+        "requirements": (0..24)
+            .map(|i| format!("{i:02}{}", "\\".repeat(1580)))
+            .collect::<Vec<_>>(),
+        "items": (0..24)
+            .map(|i| format!("item{i:02}{}", "\\".repeat(1570)))
+            .collect::<Vec<_>>(),
+        "evidence": (0..24)
+            .map(|i| serde_json::json!({
+                "id": format!("r1-{i}"),
+                "tool": "read",
+                "text": "x".repeat(1000),
+                "ok": true,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let response = direct_client()
+        .post(format!("{app}/jev/diagnose"))
+        .header("x-jev-session", "session")
+        .header("x-jev-agent", "main")
+        .header("x-jev-control-token", "fixture")
+        .json(&task)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(body["status"], "unavailable");
+}

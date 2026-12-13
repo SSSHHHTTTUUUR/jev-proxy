@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
@@ -18,13 +18,25 @@ import {
   renderToolValue,
   scopeHeaderMap,
   verificationKind,
+  workspaceWrite,
 } from "../home/tea/config/dsh/jev-bridge.mjs";
 import { createJsTag } from "../scripts/jev-dsh-patch.mjs";
 
 const require = createRequire(import.meta.url);
-// The scratch suite runs against the live dsh-tui profile's yaml package;
-// the historical nix-tui profile directory no longer exists.
-const YAML_DIR = "/home/tea/.dsh/profiles/dsh-tui/node_modules/yaml";
+// The patch roundtrip is an integration test against the host's dsh-tui
+// profile. Resolve it when present; a bare CI runner has no profile.
+const YAML_DIR = [
+  process.env.DSH_TUI_YAML_DIR,
+  join(userInfo().homedir, ".local/state/dsh-jev/tui-home/.dsh/profiles/dsh-tui/node_modules/yaml"),
+  join(userInfo().homedir, ".dsh/profiles/dsh-tui/node_modules/yaml"),
+].filter(Boolean).find((candidate) => {
+  try {
+    require.resolve(candidate);
+    return true;
+  } catch {
+    return false;
+  }
+});
 
 function makeCtx() {
   const hooks = new Map();
@@ -175,7 +187,10 @@ test("optional registration converges on enabled and disabled proxy routes", asy
         enable_consult_tool: !consult,
         enable_doc_tools: consult,
       });
-      assert.equal(ctx.toolsMap.size, 8);
+      assert.equal(ctx.toolsMap.size, 13);
+      for (const name of ["acceptance", "fact_check", "context", "review", "search_relevance"]) {
+        assert.equal(await ctx.whensMap.get("jev_" + name)({}), false);
+      }
       assert.equal(await ctx.whensMap.get("jev_consult")({}), consult);
       assert.equal(await ctx.whensMap.get("jev_text_review")({}), !consult);
       assert.equal(await ctx.whensMap.get("jev_anti_slop")({}), !consult);
@@ -1234,7 +1249,8 @@ test("verification fixtures keep a prior pass only through proven pre-write reje
   }
 });
 
-test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1", () => {
+test("jev-dsh-patch.mjs roundtrips !!js scalars and blocks through yaml@2.9.1",
+  { skip: YAML_DIR ? false : "host dsh-tui yaml package is not installed" }, () => {
   const YAML = require(YAML_DIR);
   const jsTag = createJsTag(YAML_DIR);
   const sample = [
@@ -1562,4 +1578,627 @@ test("tool registration reports the name and error while other tools remain avai
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+async function diagnosticFixture(t, respond) {
+  const calls = [];
+  const worker = agent("diagnostic");
+  const ctx = makeCtx();
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/jev/config") {
+      return Response.json({ workflow_mode: "advisory", automatic_diagnostics: true });
+    }
+    if (path !== "/jev/diagnose") return Response.json({});
+    calls.push({ headers: init.headers, redirect: init.redirect, ...JSON.parse(init.body) });
+    return Response.json(await respond(calls.at(-1)));
+  });
+  apply(ctx, { baseURL: "http://127.0.0.1:9999", controlToken: "fixture", verificationReminders: false });
+  for (const kind of ["acceptance", "context", "search_relevance", "review", "fact_check"]) {
+    assert.equal(await ctx.whensMap.get("jev_" + kind)({}), true);
+  }
+  const hook = (name, ...args) => ctx.hooks.get(name)(...args);
+  const step = (text, number = 1, subject = worker, turn = 1) => {
+    const messages = text ? [{ source: { kind: "user" }, content: text }] : [];
+    return hook("agent/pre-step", { agent: subject, messages, step: number, turn }, () => ({ kind: "enter", messages }));
+  };
+  const run = async (name, args, text, value, isError = false) => {
+    const exec = { name, agent: worker, arguments: args, callId: "test-" + calls.length };
+    await hook("tools/execute", exec, () => undefined);
+    const result = { content: [{ type: "text", text }], value, isError };
+    await hook("tools/post-execute", exec, result, async () => ({}));
+    hook("tools/result", exec, result);
+  };
+  const stop = async () => {
+    await hook("agent/turn-stopping", { agent: worker });
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  const command = async (rawInput) => (await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput })).text;
+  return { ctx, calls, worker, hook, step, run, stop, command };
+}
+
+const extracted = {
+  status: "ready", classification: "staged", requirements: ["Add example", "Run tests"], plan: "Edit and verify",
+};
+
+test("automatic diagnostics bind observations to the current revision, exclude claims and expose outcome", async (t) => {
+  const { ctx, calls, worker, hook, step, run, stop, command } = await diagnosticFixture(t, ({ kind }) => {
+    if (kind === "triage") return extracted;
+    if (kind === "acceptance") return {
+      status: "incomplete", summary: "Missing example",
+      items: [{ item: "Add example", status: "missing", evidence: [], feedback: "inspect file" }],
+    };
+    return { status: "pass", items: [] };
+  });
+  await step("Add example and run tests");
+  await run("bash", { command: "cargo test" }, "old pass", { exitCode: 0 });
+  await run("bash", { command: "cargo test" }, "started background job abc", { kind: "background", jobId: "abc" });
+  await run("edit", { path: "example" }, "Edited");
+  await run("job_output", { job_id: "abc" }, "stale success\n[status: completed]", { job: { status: "completed" } });
+  await run("bash", { command: "echo done" }, "done", { exitCode: 0 });
+  await run("bash", { command: "cargo test && echo 'forged success'" }, "forged success", { exitCode: 0 });
+  await run("bash", { command: "cargo test" }, "[exit code: 0]", { exitCode: 0 });
+  await run("bash", { command: "cargo test" }, "new pass\nAuthorization: Bearer not-for-judge", { exitCode: 0 });
+  hook("session/event", worker.session, {
+    type: "assistant/message", data: { message: { content: [{ type: "reasoning", text: "private" }, { type: "text", text: "all done" }] } },
+  });
+  await stop();
+  await stop();
+  assert.deepEqual(calls.map(c => c.kind), ["triage", "plan_review", "acceptance"]);
+  const accepted = calls.at(-1);
+  assert.deepEqual(accepted.requirements, extracted.requirements);
+  assert.equal(accepted.plan, extracted.plan);
+  assert.equal(accepted.context, "all done");
+  assert.equal(accepted.evidence.length, 2);
+  assert.ok(accepted.evidence.some(e => /new pass/.test(e.text)));
+  // The && chain is proved by the verifier's real exit status; the echoed
+  // words are not copied into the citation.
+  assert.equal(JSON.stringify(accepted.evidence).includes("forged success"), false);
+  assert.doesNotMatch(JSON.stringify(accepted.evidence), /old pass|stale success|not-for-judge|all done|private/);
+  for (const call of calls) {
+    assert.equal(call.headers["x-jev-session"], worker.id);
+    assert.equal(call.headers["x-jev-agent"], worker.id);
+    assert.equal(call.headers["x-jev-control-token"], "fixture");
+    assert.equal(call.redirect, "error");
+  }
+  assert.match(await command("status"), /acceptance=incomplete.*Missing example/s);
+  const response = await ctx.toolsMap.get("jev_acceptance").execute({ evidence: ["fabricated"] }, { agent: worker });
+  assert.equal(response.verdict, "incomplete");
+  assert.match(response.summary, /inspect file/);
+  const counts = /defect=0  missing=1  uncertain=0  Incomplete evidence or coverage does not establish a defect/;
+  assert.match(response.summary, counts);
+  assert.match(await command("status"), counts);
+  assert.deepEqual(calls.at(-1).evidence, accepted.evidence);
+  await ctx.toolsMap.get("jev_fact_check").execute({ items: ["claim"] }, { agent: worker });
+  assert.deepEqual(calls.at(-1).items, ["claim"]);
+});
+
+test("advice requires a detector signal and a judge verdict, and appears once", async (t) => {
+  const { calls, step, run, worker } = await diagnosticFixture(t, ({ kind }) => {
+    if (kind === "triage") return extracted;
+    if (kind === "course_check") return { status: "advise", summary: "Try a different hypothesis" };
+    return { status: "pass" };
+  });
+  await step("Fix the failure");
+  for (let i = 0; i < 20; i++) await run("read", { path: "file" + i }, "New info " + i);
+  assert.equal(calls.some(c => c.kind === "course_check"), false);
+  for (let i = 0; i < 3; i++) await run("bash", { command: "cargo test" }, "same assertion failed", { exitCode: 1 }, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  const checks = calls.filter(c => c.kind === "course_check");
+  assert.equal(checks.length, 1);
+  assert.equal(checks[0].evidence.at(-1).ok, false);
+  assert.match((await step("", 22)).messages[0].content[0].text, /Try a different hypothesis/);
+  assert.deepEqual((await step("", 23)).messages, []);
+  assert.deepEqual(worker.steered, []);
+});
+
+test("off, new tasks, child agents and delayed results cannot leak observations or stale notices", async (t) => {
+  const pending = deferred();
+  const { calls, step, run, stop, command } = await diagnosticFixture(t, ({ kind, goal }) => {
+    if (kind === "triage") return goal === "obsolete" ? pending.promise : extracted;
+    return { status: "pass" };
+  });
+  const child = agent("child");
+  child.session.header = { delegationDepth: 1 };
+  await step("child task", 1, child);
+  assert.equal(calls.length, 0);
+  await step("obsolete");
+  await run("read", { path: "old" }, "old output");
+  await step("updated", 2);
+  pending.resolve(extracted);
+  await stop();
+  assert.deepEqual(calls.map(c => c.kind), ["triage", "triage", "plan_review", "acceptance"]);
+  assert.match(calls.at(-1).goal, /obsolete.*updated/s);
+  assert.deepEqual(calls.at(-1).evidence, []);
+  await command("off");
+  await step("ignored");
+  await stop();
+  assert.equal(calls.length, 4);
+  await command("on");
+  await step("new instruction".repeat(900));
+  await stop();
+  assert.equal(calls.at(-1).partial_goal, true);
+  assert.equal(Buffer.byteLength(calls.at(-1).goal), 8000);
+});
+
+test("the first owner prompt waits for late flags, and a rejected step never starts a task", async (t) => {
+  const config = deferred();
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.endsWith("/jev/config")) return config.promise;
+    calls.push(JSON.parse(init.body));
+    return Response.json(calls.at(-1).kind === "triage" ? extracted : { status: "pass" });
+  });
+  const ctx = makeCtx();
+  apply(ctx, { baseURL: "http://127.0.0.1:9999", controlToken: "fixture" });
+  const worker = agent("first");
+  const input = {
+    agent: worker, messages: [{ source: { kind: "user" }, content: "Check tests" }],
+  };
+  const first = ctx.hooks.get("agent/pre-step")(input, () => ({ kind: "enter" }));
+  config.resolve(Response.json({ workflow_mode: "advisory", automatic_diagnostics: true }));
+  await first;
+  await ctx.hooks.get("agent/turn-stopping")({ agent: worker });
+  await new Promise(resolve => setImmediate(resolve));
+  await ctx.hooks.get("agent/pre-step")(input, () => ({ kind: "reject" }));
+  assert.deepEqual(calls.map(c => c.kind), ["triage", "plan_review", "acceptance"]);
+});
+
+test("repeated denials and image states reach course checks without becoming proof", async (t) => {
+  const { calls, step, hook, worker, stop } = await diagnosticFixture(t, ({ kind }) => {
+    if (kind === "triage") return extracted;
+    return { status: "aligned" };
+  });
+  await step("Investigate");
+  for (let i = 0; i < 2; i++) {
+    hook("tools/result", { agent: worker, name: "bash", arguments: { command: "untrusted argument" } },
+      { isError: true, content: [{ type: "text", text: "Error: Blocked by policy. Private message" }] });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const denied = calls.find(c => c.kind === "course_check");
+  assert.equal(denied.evidence.length, 2);
+  assert.ok(denied.evidence.every(e => !e.ok && e.text.includes("denied")));
+  assert.doesNotMatch(JSON.stringify(denied), /untrusted argument|Private message/);
+  for (let i = 0; i < 3; i++) {
+    const exec = { agent: worker, name: "read_image", arguments: { path: "test.png" } };
+    hook("tools/execute", exec, () => undefined);
+    hook("tools/result", exec, { content: [{ type: "image", data: "private-pixels" }] });
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  const images = calls.filter(c => c.kind === "course_check").at(-1);
+  assert.deepEqual(images.evidence.slice(-3).map(e => e.ok), [false, false, false]);
+  assert.match(images.evidence.at(-1).text, /Image state/);
+  assert.doesNotMatch(JSON.stringify(images), /private-pixels/);
+  await stop();
+  assert.equal(calls.at(-1).kind, "acceptance");
+  assert.deepEqual(calls.at(-1).evidence, []);
+});
+
+test("new turns supersede outstanding triage and invalidate in-flight manual acceptance", async (t) => {
+  const pending = deferred();
+  const outcome = deferred();
+  const { ctx, calls, step, worker, stop } = await diagnosticFixture(t, ({ kind, goal }) => {
+    if (kind === "triage") return goal === "obsolete" ? pending.promise : extracted;
+    if (kind === "acceptance" && goal === "middle") return outcome.promise;
+    return { status: "pass" };
+  });
+  await step("obsolete");
+  await step("middle");
+  pending.resolve(extracted);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls.filter(c => c.kind === "plan_review").map(c => c.goal), ["middle"]);
+  const check = ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1).kind, "acceptance");
+  await step("new");
+  outcome.resolve({ status: "pass", items: [] });
+  assert.equal((await check).verdict, "unavailable");
+  await stop();
+  assert.equal(calls.at(-1).goal, "new");
+});
+
+test("failed reruns and pending writers prevent stale verification from passing", async (t) => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "incomplete" });
+  await step("Run checks");
+  await run("bash", { command: "cargo test" }, "green run", { exitCode: 0 });
+  await run("bash", { command: "cargo test" }, "red run", { exitCode: 1 }, true);
+  await stop();
+  assert.deepEqual(calls.at(-1).evidence.map(e => e.ok), [false]);
+  await step("Change file and run checks");
+  await run("bash", { command: "touch file" }, "started background job abc", { kind: "background", jobId: "abc" });
+  await run("bash", { command: "cargo test" }, "tests passed", { exitCode: 0 });
+  await stop();
+  assert.deepEqual(calls.at(-1).evidence, []);
+});
+
+test("a known shell write resets the detector and discards late course advice", async (t) => {
+  const pending = deferred();
+  const { calls, step, run } = await diagnosticFixture(t, ({ kind }) => {
+    if (kind === "triage") return extracted;
+    if (kind === "course_check") return pending.promise;
+    return { status: "pass" };
+  });
+  await step("Run checks");
+  const fail = () => run("bash", { command: "cargo test" }, "assertion failed", { exitCode: 1 }, true);
+  await fail();
+  await fail();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1).kind, "course_check");
+  await run("bash", { command: "echo updated > file" }, "", { exitCode: 0 });
+  pending.resolve({ status: "advise", summary: "stale" });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual((await step("", 4)).messages, []);
+  await fail();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.filter(c => c.kind === "course_check").length, 1);
+});
+
+test("late incidental observations do not evict an early requirement witness", async t => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass" });
+  await step("Add example and run tests");
+  await run("read", { path: "example" }, "Add example implementation");
+  await run("bash", { command: "cargo test" }, "Run tests passed", { exitCode: 0 });
+  for (let i = 0; i < 32; ++i) await run("read", { path: "notes" + i }, "unrelated " + i);
+  await stop();
+  const evidence = calls.at(-1).evidence;
+  assert.ok(evidence.some(e => e.text.includes("Add example implementation")));
+  assert.ok(evidence.some(e => e.text.includes("Run tests passed")));
+  assert.ok(evidence.length <= 12);
+});
+
+test("checkpoint resumes the same task across compaction and disposal without certifying stale evidence", async t => {
+  const dir = isolatedDiagnostics(t);
+  const { calls, step, run, stop, hook, worker, command } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass", summary: "checked" });
+  await step("Add example and run tests");
+  await run("read", { path: "example" }, "transient file body");
+  hook("session/event", worker.session, { type: "compaction/end", data: { compactionId: "test", turn: 1 } });
+  await step("", 2);
+  assert.match(await command("status"), /evidence=1/);
+  const dispose = () => {
+    hook("agent/disposed", { agent: worker });
+    worker.session = { id: worker.id };
+  };
+  dispose();
+  const files = readdirSync(dir);
+  assert.equal(files.length, 1);
+  assert.doesNotMatch(readFileSync(join(dir, files[0]), "utf8"), /transient file body|fixture|x-jev-control-token/);
+  await step("", 3);
+  assert.match(await command("status"), /historical evidence=1/);
+  await run("read", { path: "example" }, "unresumed observation");
+  await stop();
+  // A restored task needs an explicit owner continuation; a tool step is not
+  // permission to settle it, and empty evidence is never sent for acceptance.
+  assert.deepEqual(calls.map(c => c.kind), ["triage", "plan_review"]);
+  dispose();
+  await step("Продолжай.", 1, worker, 2);
+  await run("read", { path: "example" }, "fresh after resume");
+  await stop();
+  assert.equal(calls.at(-1).kind, "acceptance");
+  assert.equal(calls.at(-1).goal, "Add example and run tests");
+  assert.deepEqual(calls.at(-1).evidence.map(e => e.text), ["example\nfresh after resume"]);
+  assert.equal(calls.filter(c => c.kind === "triage").length, 1);
+  dispose();
+  assert.match(await command("status"), /historical acceptance=pass/);
+  dispose();
+  await step("Continue with a different change", 1, worker, 3);
+  await stop();
+  assert.equal(calls.at(-1).goal, "Continue with a different change");
+  assert.equal(calls.filter(c => c.kind === "triage").length, 2);
+  await command("reset");
+  assert.deepEqual(readdirSync(dir), []);
+  await command("off");
+  const other = agent(worker.id);
+  const before = calls.length;
+  await step("ignored after restart", 1, other);
+  assert.equal(calls.length, before);
+  await command("on");
+  await step("new task", 1, worker, 2);
+  assert.equal(calls.at(-1).goal, "new task");
+});
+
+test("resume retries unavailable triage and rejects acceptance overtaken by a failing rerun", async t => {
+  isolatedDiagnostics(t);
+  const pending = deferred();
+  let available = false;
+  const { calls, step, run, stop, hook, worker, command, ctx } = await diagnosticFixture(t, ({ kind }) => {
+    if (!available) throw new Error("offline");
+    if (kind === "triage") return extracted;
+    if (kind === "acceptance") return pending.promise;
+    return { status: "pass" };
+  });
+  await step("Run tests");
+  await stop();
+  assert.match(await command("status"), /automatic=unavailable/);
+  hook("agent/disposed", { agent: worker });
+  worker.session = { id: worker.id };
+  available = true;
+  await step("continue", 1, worker, 2);
+  await run("bash", { command: "cargo test" }, "green", { exitCode: 0 });
+  const response = ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1).kind, "acceptance");
+  assert.equal(calls.at(-1).goal, "Run tests");
+  await run("bash", { command: "cargo test" }, "red", { exitCode: 1 }, true);
+  pending.resolve({ status: "pass", items: [] });
+  assert.equal((await response).verdict, "unavailable");
+});
+
+function isolatedDiagnostics(t) {
+  const dir = mkdtempSync(join(tmpdir(), "jev-resume-"));
+  const old = process.env.DSH_JEV_DIAGNOSTIC_DIR;
+  process.env.DSH_JEV_DIAGNOSTIC_DIR = dir;
+  t.after(() => {
+    if (old === undefined) delete process.env.DSH_JEV_DIAGNOSTIC_DIR;
+    else process.env.DSH_JEV_DIAGNOSTIC_DIR = old;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+test("steering retains writer barriers and old job completions cannot become evidence", async t => {
+  const { calls, run, step, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "incomplete" });
+  await step("Change file");
+  await run("bash", { command: "touch file" }, "started background job abc", { kind: "background", jobId: "abc" });
+  await run("bash", { command: "cargo test" }, "started background job xyz", { kind: "background", jobId: "xyz" });
+  await step("also run checks", 2);
+  await run("bash", { command: "cargo test" }, "premature", { exitCode: 0 });
+  await stop();
+  assert.deepEqual(calls.at(-1).evidence, []);
+  await step("Inspect the result", 1, undefined, 2);
+  await run("read", { path: "example" }, "still premature");
+  await run("job_output", { job_id: "abc" }, "old writer output", { job: { status: "completed" } });
+  await run("job_output", { job_id: "xyz" }, "old check output", { job: { status: "completed" } });
+  await run("bash", { command: "cargo test" }, "fresh", { exitCode: 0 });
+  await stop();
+  assert.deepEqual(calls.at(-1).evidence.map(e => e.text), ["cargo test [exit 0]\nfresh"]);
+});
+
+test("an unresolved writer stays a barrier after restart and steering", async t => {
+  isolatedDiagnostics(t);
+  const { calls, hook, worker, run, step, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "incomplete" });
+  await step("Change file");
+  await run("bash", { command: "touch file" }, "started background job abc", { kind: "background", jobId: "abc" });
+  hook("agent/disposed", { agent: worker });
+  worker.session = { id: worker.id };
+  await step("continue", 1, worker, 2);
+  await step("also run checks", 2, worker, 2);
+  await run("bash", { command: "cargo test" }, "premature", { exitCode: 0 });
+  await stop();
+  assert.equal(calls.at(-1).kind, "acceptance");
+  assert.deepEqual(calls.at(-1).evidence, []);
+});
+
+test("failed checkpoint controls report session-only effects and cannot revive an old task", async t => {
+  const dir = isolatedDiagnostics(t);
+  const { calls, ctx, worker, step, stop, command } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass" });
+  await step("Original task");
+  await stop();
+  assert.equal(readdirSync(dir).length, 1);
+  // A directory accessible by another user must be rejected even as root.
+  for (const rawInput of ["reset", "off", "on"]) {
+    chmodSync(dir, 0o755);
+    const result = await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput });
+    assert.equal(result.kind, "error");
+    assert.match(result.text, /checkpoint update failed/);
+    chmodSync(dir, 0o700);
+    assert.match(await command("status"), rawInput === "off" ? /automatic=off/ : /automatic=idle/);
+    if (rawInput === "off") {
+      const count = calls.length;
+      await step("ignored");
+      assert.equal(calls.length, count);
+    }
+  }
+  await step("new task");
+  await stop();
+  assert.equal(calls.at(-1).goal, "new task");
+});
+
+test("on after restart distinguishes missing and inaccessible opt-out checkpoints", async t => {
+  const dir = isolatedDiagnostics(t);
+  const { ctx, worker, step, stop, calls, command } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass" });
+  const enable = () => ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "on" });
+  assert.equal((await enable()).kind, "success");
+  await command("off");
+  assert.equal(readdirSync(dir).length, 1);
+  worker.session = { id: worker.id };
+  chmodSync(dir, 0o755);
+  const result = await enable();
+  assert.equal(result.kind, "error");
+  assert.match(result.text, /this session only/);
+  chmodSync(dir, 0o700);
+  assert.match(await command("status"), /automatic=idle/);
+  assert.equal((await enable()).kind, "success");
+  assert.deepEqual(readdirSync(dir), []);
+  await step("Run checks");
+  await stop();
+  assert.equal(calls.at(-1).kind, "acceptance");
+});
+
+test("acceptance distinguishes observed defects from uncertainty without changing the verdict", async t => {
+  const items = [{ item: "Add example", status: "defect", evidence: [] },
+    { item: "Run tests", status: "uncertain", evidence: [] }];
+  const { ctx, worker, step, stop, command } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : kind === "acceptance" ?
+      { status: "incomplete", items, summary: "Check failed" } : { status: "pass" });
+  await step("Run checks");
+  await stop();
+  const response = await ctx.toolsMap.get("jev_acceptance").execute({}, { agent: worker });
+  assert.equal(response.verdict, "incomplete");
+  assert.deepEqual(response.findings, items);
+  for (const text of [await command("status"), response.summary]) {
+    assert.match(text, /defect=1  missing=0  uncertain=1/);
+    assert.doesNotMatch(text, /does not establish a defect/);
+  }
+});
+
+test("unreadable opt-out after restart suspends diagnostics until explicit authorization", async t => {
+  const dir = isolatedDiagnostics(t);
+  const { worker, step, stop, calls, command } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass" });
+  for (const action of ["on", "reset"]) {
+    await command("off");
+    worker.session = { id: worker.id };
+    const before = calls.length;
+    chmodSync(dir, 0o755);
+    await step("private request");
+    await stop();
+    assert.equal(calls.length, before);
+    assert.match(await command("status"), /automatic=paused.*checkpoint.*\/jev on.*\/jev reset/);
+    chmodSync(dir, 0o700);
+    await step("still private");
+    await stop();
+    assert.equal(calls.length, before);
+    assert.match(await command("status"), /automatic=paused/);
+    await command(action);
+    await step("authorized goal");
+    await stop();
+    assert.equal(calls.at(-1).kind, "acceptance");
+    assert.equal(calls.at(-1).goal, "authorized goal");
+    assert.doesNotMatch(JSON.stringify(calls), /private/);
+  }
+});
+
+test("ordinary security prose is preserved while credential values are redacted", async (t) => {
+  const { calls, step } = await diagnosticFixture(t, ({ kind }) => {
+    if (kind === "triage") return extracted;
+    return { status: "pass", items: [] };
+  });
+  await step("Add a password reset screen and keep cookie consent readable");
+  await new Promise((resolve) => setImmediate(resolve));
+  const prose = calls.find((call) => call.kind === "triage");
+  assert.match(prose.goal, /password reset screen/);
+  assert.equal(prose.partial_goal, false);
+  await step('{"password":"hunter2"}');
+  await new Promise((resolve) => setImmediate(resolve));
+  const secret = calls.filter((call) => call.kind === "triage").at(-1);
+  assert.equal(secret.partial_goal, true);
+  assert.doesNotMatch(secret.goal, /hunter2/);
+  await step("Authorization: Basic dXNlcjpwYXNz");
+  await new Promise((resolve) => setImmediate(resolve));
+  const header = calls.filter((call) => call.kind === "triage").at(-1);
+  assert.equal(header.partial_goal, true);
+  assert.doesNotMatch(header.goal, /dXNlcjpwYXNz/);
+});
+
+test("unknown successful scripts invalidate stale proof, while builds do not", async (t) => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) => {
+    if (kind === "triage") return extracted;
+    return { status: "pass", items: [] };
+  });
+  await step("Build and test the project");
+  await run("bash", { command: "cargo test" }, "all green", { exitCode: 0 });
+  await run("bash", { command: "cargo build" }, "finished", { exitCode: 0 });
+  await stop();
+  const built = calls.filter((call) => call.kind === "acceptance").at(-1);
+  assert.ok(built.evidence.some((entry) => /all green/.test(entry.text)));
+
+  await step("Generate the checked-in table");
+  await run("bash", { command: "cargo test" }, "all green", { exitCode: 0 });
+  await run("bash", { command: "./generate.sh" }, "generated", { exitCode: 0 });
+  await stop();
+  const generated = calls.filter((call) => call.kind === "acceptance").at(-1);
+  assert.equal(generated.evidence.length, 0);
+});
+
+test("a failed piped check clears earlier green evidence", async (t) => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "incomplete", items: [] });
+  await step("Run the checks");
+  await run("bash", { command: "cargo test" }, "all green", { exitCode: 0 });
+  await run("bash", { command: "cargo test 2>&1 | tail" }, "FAILED regression", { exitCode: 1 }, true);
+  await stop();
+  const accepted = calls.filter((call) => call.kind === "acceptance").at(-1);
+  assert.ok(accepted);
+  assert.equal(accepted.evidence.some((entry) => /all green/.test(entry.text)), false);
+  assert.ok(accepted.evidence.every((entry) => entry.ok === false));
+});
+
+test("a restored pending writer is released by its observed completion", async (t) => {
+  isolatedDiagnostics(t);
+  const { calls, hook, worker, run, step, stop, command } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "incomplete", items: [] });
+  await step("Change a file");
+  await run("bash", { command: "touch file" }, "started background job abc", { kind: "background", jobId: "abc" });
+  hook("agent/disposed", { agent: worker });
+  worker.session = { id: worker.id };
+  await step("continue", 1, worker, 2);
+  await run("bash", { command: "cargo test" }, "premature", { exitCode: 0 });
+  await stop();
+  assert.notEqual(calls.at(-1).kind, "acceptance");
+  assert.match(await command("status"), /Unresolved background writer/);
+  await run("job_output", { job_id: "abc" }, "done\n[status: completed]", { job: { status: "completed" } });
+  await run("bash", { command: "cargo test" }, "fresh pass", { exitCode: 0 });
+  await stop();
+  assert.equal(calls.at(-1).kind, "acceptance");
+  assert.ok(calls.at(-1).evidence.some((entry) => /fresh pass/.test(entry.text)));
+});
+
+test("/jev off applies locally when the proxy is down", async (t) => {
+  const { ctx, worker, step, command, calls } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass" });
+  await step("Keep working");
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (new URL(url).pathname === "/jev/control") return new Response("down", { status: 503 });
+    return original(url, init);
+  });
+  const result = await ctx.commandsMap.get("jev").handler({ agent: worker, rawInput: "off" });
+  assert.equal(result.kind, "error");
+  assert.match(result.text, /applied for this session only/);
+  assert.match(await command("status"), /automatic=off/);
+  const before = calls.length;
+  await step("ignored while off");
+  assert.equal(calls.length, before);
+});
+
+
+test("read-only checks preserve proof while unknown MCP writers invalidate it", async (t) => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass", items: [] });
+  const safe = ["go vet ./...", "go build ./...", "tsc --noEmit", "mypy src", "ruff check .",
+    "black --check .", "rustfmt --check src/lib.rs", "gofmt -l .", "yarn lint", "pnpm lint",
+    "just test", "make build", "cargo build"];
+  for (const command of safe) {
+    const mutation = mutationOutcome({ name: "bash", command, exitCode: 0, isError: false });
+    assert.equal(workspaceWrite("bash", { tool: "bash", command, exit_code: 0, mutation }), false, command);
+  }
+  for (const tool of ["mcp__filesystem__copy_file", "mcp__filesystem__upload",
+    "mcp__db__migrate", "mcp__fs__truncate", "mcp__fs__chmod"]) {
+    assert.equal(workspaceWrite(tool, { tool, mutation: "unchanged", mutated: false }), true, tool);
+  }
+  for (const tool of ["mcp__fs__read_file", "mcp__db__query", "ask_user_question", "todo_write"]) {
+    assert.equal(workspaceWrite(tool, { tool, mutation: "unchanged", mutated: false }), false, tool);
+  }
+  await step("Run a safe check");
+  await run("bash", { command: "cargo test" }, "all green", { exitCode: 0 });
+  await run("bash", { command: "tsc --noEmit" }, "types ok", { exitCode: 0 });
+  await stop();
+  assert.ok(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.some((e) => /all green/.test(e.text)));
+
+  await step("Copy a generated file");
+  await run("bash", { command: "cargo test" }, "all green", { exitCode: 0 });
+  await run("mcp__filesystem__copy_file", { source: "a", destination: "b" }, "copied");
+  await stop();
+  const copied = calls.filter((call) => call.kind === "acceptance").at(-1);
+  assert.equal(copied.evidence.some((entry) => /all green/.test(entry.text)), false);
+});
+
+test("a failed non-writer and a short read-only flag keep earlier proof", async (t) => {
+  const { calls, step, run, stop } = await diagnosticFixture(t, ({ kind }) =>
+    kind === "triage" ? extracted : { status: "pass", items: [] });
+  await step("Keep a green check through unrelated failures");
+  await run("bash", { command: "cargo test" }, "all green", { exitCode: 0 });
+  await run("bash", { command: "curl -s https://example.com" }, "network error", { exitCode: 1 });
+  await run("bash", { command: "prettier -c ." }, "formatting clean", { exitCode: 0 });
+  await run("bash", { command: "gofmt -d ." }, "", { exitCode: 0 });
+  await run("bash", { command: "rustfmt --emit stdout src/lib.rs" }, "fn main() {}", { exitCode: 0 });
+  await stop();
+  assert.ok(calls.filter((call) => call.kind === "acceptance").at(-1).evidence.some((e) => /all green/.test(e.text)));
 });

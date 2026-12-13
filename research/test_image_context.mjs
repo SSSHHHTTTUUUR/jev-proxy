@@ -17,7 +17,17 @@ function runHarness() {
   })
 }
 
-test('installed DSH image-context assessment is deterministic and fail-closed', () => {
+function installedDshAvailable() {
+  try {
+    execFileSync('which', ['dsh'], { stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('installed DSH image-context assessment is deterministic and fail-closed',
+  { skip: installedDshAvailable() ? false : 'installed DSH is not available' }, () => {
   const first = runHarness()
   const second = runHarness()
   assert.equal(second, first, 'harness output must be byte-identical across runs')

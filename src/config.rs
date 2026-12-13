@@ -230,6 +230,9 @@ pub struct FileConfig {
     /// Optional staged workflow. `off` skips the plan gate. Safety stays.
     #[serde(default)]
     pub workflow_mode: WorkflowMode,
+    /// Opt in to bridge-driven diagnostics in advisory workflows.
+    #[serde(default)]
+    pub automatic_diagnostics: bool,
     /// In `staged`, block edit/write/mutating bash until `jev_plan_review` is approved.
     #[serde(default = "default_require_plan")]
     pub require_plan_before_write: bool,
@@ -387,6 +390,7 @@ impl Default for FileConfig {
             enforce_pinned_model: ModelPin::Warn,
             verdicts_path: None,
             workflow_mode: WorkflowMode::default(),
+            automatic_diagnostics: false,
             require_plan_before_write: default_require_plan(),
             consecutive_stop_escalate: default_stop_escalate(),
             per_turn_judge: default_per_turn_judge(),
@@ -505,6 +509,7 @@ pub struct Settings {
     pub control_token: Option<String>,
     pub port_file: Option<PathBuf>,
     pub workflow_mode: WorkflowMode,
+    pub automatic_diagnostics: bool,
     pub require_plan_before_write: bool,
     pub consecutive_stop_escalate: u32,
     pub per_turn_judge: bool,
@@ -679,6 +684,7 @@ impl Settings {
             control_token,
             port_file: cli.port_file.clone(),
             workflow_mode: file.workflow_mode,
+            automatic_diagnostics: file.automatic_diagnostics,
             require_plan_before_write: file.require_plan_before_write,
             consecutive_stop_escalate: file.consecutive_stop_escalate,
             per_turn_judge: file.per_turn_judge,
@@ -723,6 +729,7 @@ impl Settings {
             control_token: None,
             port_file: None,
             workflow_mode: WorkflowMode::Off,
+            automatic_diagnostics: false,
             require_plan_before_write: true,
             consecutive_stop_escalate: 3,
             // Production default: no Jev call on ordinary worker turns.
@@ -967,6 +974,7 @@ enable_jev_tool = true
     fn per_turn_judging_is_off_and_the_tool_flags_default() {
         let absent: FileConfig = toml::from_str("mode = \"shadow\"").unwrap();
         assert!(!absent.per_turn_judge);
+        assert!(!absent.automatic_diagnostics);
         assert!(absent.enable_consult_tool);
         assert!(!absent.enable_doc_tools);
         assert_eq!(absent.course_check_interval_turns, 6);

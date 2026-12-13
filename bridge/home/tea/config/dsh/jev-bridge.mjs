@@ -9,7 +9,7 @@
 // document tools (jev_text_review, jev_anti_slop) follow the response, with
 // plugin defaults (consult on, docs off) when the boot config is unavailable.
 //
-// dsh 0.2.2-rc.1, read from the installed @deepseek-ai packages:
+// dsh 0.2.2-rc.5, read from the installed @deepseek-ai packages:
 //   ctx.tools.register(definition, { when }) -> disposer
 //   ctx.tools.guard(fn) and the tools/pre-execute waterfall (not calling next owns the decision)
 //   tools/post-execute may return additionalContexts
@@ -25,6 +25,8 @@
 //   ctx.commands.register({ name, description, input, handler }) for /jev.
 //     The handler receives { rawInput, agent }.
 
+import { clipExcerpt, enableDiagnostic, readDiagnostic, recordEvidence, removeDiagnostic, saveDiagnostic, selectEvidence } from "./jev-evidence.mjs";
+import { createProgressDetector } from "./jev-progress.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync } from "node:fs";
@@ -45,7 +47,28 @@ const SCOPE_TOKEN = /^[A-Za-z0-9._-]{1,128}$/;
 // The jev_* decision tools wait on a model call inside jev-proxy; the hook
 // routes above stay fast and keep the short budget.
 const MODEL_TIMEOUT_MS = 30_000;
-const EDIT_TOOLS = new Set(["edit", "write", "apply_patch", "applypatch", "notebookedit"]);
+const EDIT_TOOLS = new Set(["edit", "write", "apply_patch", "applypatch", "notebookedit",
+  "str_replace_editor", "str_replace_based_edit_tool"]);
+const WRITE_NAME = /(?:^|[_-])(?:write|edit|create|delete|remove|move|rename|patch|insert|append|replace)(?:$|[_-])/;
+const READ_ONLY_TOOLS = new Set([
+  "todo_write", "exit_plan_mode", "ask_user_question", "job_output", "job_list", "job_kill",
+  "read", "readfile", "read_file", "readmultiplefiles", "read_multiple_files", "read_image",
+  "glob", "grep", "web_fetch", "web_search", "memory_search", "memory_get", "list_agents",
+  "send_message", "wait_agent", "get_goal", "create_goal", "update_goal", "present", "skill",
+  "read_url", "fetch_url", "list_files", "list_directory", "search_files", "find_files",
+  "get_file_metadata", "stat", "ls", "view", "inspect", "query", "describe", "show",
+]);
+const READ_ONLY_NAME = /(?:^|[_-])(?:read|reader|get|list|search|query|inspect|view|find|glob|grep|fetch|status|describe|show|stat|exists|check)(?:$|[_-])/;
+
+function writeLikeName(name) {
+  return !["todo_write", "exit_plan_mode"].includes(name) && WRITE_NAME.test(name);
+}
+
+function readOnlyToolName(name) {
+  if (READ_ONLY_TOOLS.has(name)) return true;
+  if (writeLikeName(name)) return false;
+  return READ_ONLY_NAME.test(name);
+}
 // DSH puts the stable machine code on result.error.info.code. These are the
 // failures that prove no write happened: pre-dispatch refusal and edit/patch
 // validation that rejects the request before touching the file.
@@ -110,6 +133,7 @@ export function apply(ctx, config) {
   // review — without it the route 403s and the assess path is dead in
   // every real deployment, failing closed to the human answerer).
   registration.controlToken = controlToken;
+  const diagnostics = taskDiagnostics(registration);
 
   // Bridge-local denial audit trail (design A5): fire-and-forget, bounded
   // payload (never argument content), silently dropped when the proxy is
@@ -186,10 +210,15 @@ export function apply(ctx, config) {
   });
 
   ctx.on("tools/execute", (exec, next) => {
+    diagnostics.dispatch(exec);
     awaitingDispatch.delete(exec);
     forgetPendingCall(registration, exec);
     return next();
   });
+
+  // DSH publishes the final immutable result here after any other plugin
+  // has replaced or blocked its content. A denial is also an observation.
+  ctx.on("tools/result", diagnostics.observe);
 
   ctx.on("tools/post-execute", async (exec, result, next) => {
     forgetPendingCall(registration, exec);
@@ -249,6 +278,7 @@ export function apply(ctx, config) {
     // Register the whole catalog up front and await the config inside when().
     const staged = (flags) => ["staged", "advisory"].includes(flags?.workflow_mode);
     const catalog = [
+      ...diagnostics.tools.map((definition) => [definition, diagnostics.enabled]),
       [consultTool(base), (flags) => flags.enable_consult_tool],
       [textReviewTool(base), (flags) => flags.enable_doc_tools],
       [antiSlopTool(base), (flags) => flags.enable_doc_tools],
@@ -290,34 +320,46 @@ export function apply(ctx, config) {
     bridgeWarning(ctx, "DSH tools.register is unavailable. Load the bridge at host scope with dsh-tools.");
   }
 
-  if (remindersOn) {
-    // The driver checks the next-step queue after this listener. Only concrete
-    // local verification evidence can continue an otherwise completed turn.
-    ctx.on("agent/turn-stopping", (payload) => {
-      const agent = payload?.agent;
-      if (!agent || typeof agent.steer !== "function") return;
+  ctx.on("agent/turn-stopping", ({ agent }) => {
+    if (!agent) return;
+    if (remindersOn && typeof agent.steer === "function") {
       const reminder = takeReminder(verification, agent);
-      if (!reminder) return;
-      try {
-        agent.steer(userNotice(reminder));
-      } catch {
-        // A steer failure must not take down the dsh-tui session.
+      if (reminder) {
+        try {
+          agent.steer(userNotice(reminder));
+          return; // accept only after the reminder's extra step
+        } catch {
+          // A steer failure must not take down the dsh-tui session.
+        }
       }
-    });
+    }
+    const done = diagnostics.finish(agent);
+    // Headless tears the proxy down on exit. An interactive session can
+    // display the pending outcome via /jev status while it settles.
+    if (process.env.DSH_TUI_BACKEND !== "dsh") return done;
+  });
 
-    ctx.on("agent/pre-step", (payload, next) => {
-      const messages = Array.isArray(payload?.messages) ? payload.messages : [];
-      const userText = messages
-        .filter((message) => message?.source?.kind === "user")
-        .map(messageText)
-        .join("\n")
-        .trim();
-      if (userText && payload?.agent) {
-        verification.set(payload.agent, noteUserInstruction(userText));
-      }
-      return typeof next === "function" ? next() : undefined;
+  ctx.on("agent/pre-step", (payload, next) => {
+    const messages = Array.isArray(payload?.messages) ? payload.messages : [];
+    const userText = messages
+      .filter((message) => message?.source?.kind === "user")
+      .map(messageText)
+      .join("\n")
+      .trim();
+    const decision = typeof next === "function" ? next() : undefined;
+    if (!userText || !payload?.agent) return diagnostics.inject(payload?.agent, decision, payload?.turn);
+    if (remindersOn) verification.set(payload.agent, noteUserInstruction(userText));
+    // Normally DSH awaits tool discovery first. Also handle hosts that
+    // propose the first step concurrently with the initial config fetch.
+    return Promise.all([decision, waitForConfig(registration, payload.signal)]).then(([step, ready]) => {
+      if (ready && step?.kind === "enter") diagnostics.begin(payload.agent, userText, payload.step, payload.turn);
+      return step;
     });
-  }
+  });
+
+  ctx.on("session/event", (session, event) => {
+    if (event.type === "assistant/message") diagnostics.claim(session, event.data.message);
+  });
 
   // Worker chat requests. Side requests (session titles, compaction) set
   // purpose and stay on the legacy scope so a short prompt cannot reset the
@@ -338,6 +380,7 @@ export function apply(ctx, config) {
   // clean. A dirty or mid-plan scope is kept so a later resume with the same
   // session id still has its verification state.
   ctx.on("agent/disposed", (payload) => {
+    diagnostics.clear(payload?.agent);
     const scope = scopeHeadersFromAgent(payload?.agent);
     if (!base || !scope) return;
     postJson(base, "/jev/release", {}, TIMEOUT_MS, scope).catch(() => {});
@@ -351,6 +394,12 @@ export function apply(ctx, config) {
       async handler(invocation) {
         const word = String(invocation?.rawInput || "").trim().split(/\s+/)[0] || "status";
         const command = ["off", "on", "status", "reset"].includes(word) ? word : "status";
+        // Off/reset must take effect even when the proxy dies: otherwise a
+        // network failure would leave the supervisor enabled against the
+        // owner's explicit instruction. The remote call is still attempted so
+        // its stage/bypass state stays in sync.
+        const local = command === "off" || command === "reset"
+          ? diagnostics.control(invocation?.agent, command) : null;
         const body = await controlJson(
           base,
           controlToken,
@@ -359,12 +408,38 @@ export function apply(ctx, config) {
           scopeHeadersFromAgent(invocation?.agent),
         );
         if (!body) {
+          if (command === "status") {
+            const automatic = diagnostics.status(invocation?.agent);
+            if (automatic.length) return { kind: "success", text: automatic.join("\n") };
+          }
+          if (local !== null) {
+            return {
+              kind: "error",
+              text: `jev ${command} applied for this session only; jev-proxy is unavailable. Local safety blocks still apply.`,
+            };
+          }
           return { kind: "error", text: "jev-proxy is unavailable. Local safety blocks still apply." };
+        }
+        if (diagnostics.control(invocation?.agent, command) === false) {
+          return {
+            kind: "error",
+            text: `jev ${command} applied for this session only. Diagnostic checkpoint update failed. Previous settings or task data may return after restart.`,
+          };
         }
         if (command !== "status" && command !== "reset") {
           return {
             kind: "success",
             text: `jev ${command}: stage=${body.stage} bypass=${body.bypass}`,
+          };
+        }
+        const automatic = diagnostics.status(invocation?.agent);
+        if (automatic.length) {
+          return {
+            kind: "success",
+            text: [
+              `jev ${command}  advisory  bypass=${body.bypass}  dirty=${body.dirty}`,
+              ...automatic,
+            ].join("\n"),
           };
         }
         return {
@@ -1378,11 +1453,135 @@ function rememberBackgroundJob(jobs, cap, jobId, exec) {
   }
 }
 
+// Build, staging and test commands do not rewrite the source that the
+// evidence describes. They are not proof either; they simply must not erase
+// a prior green result. Unknown shell commands stay conservative.
+const NON_SOURCE_CARGO = new Set(["build", "check", "clippy", "clean", "doc",
+  "fetch", "update", "install", "metadata", "tree", "vendor", "package", "publish"]);
+const SAFE_GIT = new Set(["add", "commit", "tag", "push", "fetch", "remote",
+  "status", "diff", "log", "show", "rev-parse", "rev-list", "merge-base",
+  "ls-files", "blame", "branch", "grep", "ls-tree", "cat-file", "diff-tree",
+  "describe", "for-each-ref", "check-ignore", "check-attr", "count-objects",
+  "fsck", "version", "help", "shortlog", "whatchanged", "reflog"]);
+const DESTRUCTIVE_GIT = new Set(["clean", "checkout", "switch", "restore",
+  "stash", "merge", "rebase", "cherry-pick", "reset", "revert", "pull"]);
+
+function nonWorkspaceSegment(segment) {
+  const list = unwrapCommandTokens(tokens(stripSinkRedirects(segment)));
+  const head = baseName(list[0] || "").toLowerCase();
+  if (!head) return true;
+  if (head === "cargo") {
+    const sub = list.slice(1).find((token) => !token.startsWith("-") && !token.startsWith("+"));
+    if (["test", "clippy", "check", "bench", "audit", "deny"].includes(sub)) return true;
+    if (sub === "nextest") return list[2] === "run";
+    if (NON_SOURCE_CARGO.has(sub)) return true;
+    if (sub === "fmt") return list.includes("--check");
+    return false;
+  }
+  if (head === "git") return SAFE_GIT.has(list[1]);
+  if (head === "python" || head === "python3") {
+    return list[1] === "-m" && ["pytest", "unittest", "mypy", "ruff", "black"].includes(list[2]);
+  }
+  if (head === "pytest" || head === "py.test") return true;
+  if (["npm", "pnpm", "yarn"].includes(head)) {
+    return list[1] === "test" || list[1] === "lint" || (list[1] === "run" &&
+      ["test", "check", "lint", "build", "typecheck", "types"].includes(list[2]));
+  }
+  if (head === "make") return ["test", "check", "build", "lint"].includes(list[1]);
+  if (head === "nix") return ["build", "flake", "develop", "shell"].includes(list[1]);
+  if (head === "go") return ["test", "vet", "build", "list", "env"].includes(list[1]);
+  if (head === "tsc") return list.includes("--noEmit");
+  if (head === "curl") return !list.some((token) =>
+    ["-o", "--output", "-O", "--remote-name", "-J", "--remote-header-name"].includes(token));
+  if (head === "wget") return list.includes("--spider");
+  if (head === "mypy" || head === "pyright" || head === "shellcheck" ||
+      head === "hadolint" || head === "eslint") return !list.some((token) => token === "--fix" || token === "--write");
+  if (head === "ruff") return !list.includes("--fix") &&
+    (list[1] === "check" || (list[1] === "format" && list.includes("--check")));
+  if (head === "black") return list.includes("--check") || list.includes("--diff");
+  if (head === "rustfmt") return list.includes("--check") ||
+    (list.includes("--emit") && list.includes("stdout"));
+  if (head === "gofmt") return list.includes("--check") || list.includes("-l") || list.includes("-d");
+  if (head === "prettier") return list.includes("--check") || list.includes("-c");
+  if (head === "just") return ["test", "check", "lint"].includes(list[1]);
+  if (["dotnet", "mvn", "gradle"].includes(head)) return ["test", "build", "check"].includes(list[1]);
+  return false;
+}
+
+function nonWorkspaceCommand(command) {
+  const parts = andParts(command);
+  if (parts) return parts.every((part) => !part.trim() || nonWorkspaceSegment(part) || readOnlySegment(part));
+  const stages = [];
+  for (const group of pipelineGroups(command)) {
+    for (const stage of splitStages(group)) stages.push(stage);
+  }
+  if (!stages.length) return false;
+  let sawVerifier = false;
+  for (const stage of stages) {
+    if (nonWorkspaceSegment(stage)) {
+      sawVerifier ||= segmentVerifier(stripSinkRedirects(stage), 0);
+      continue;
+    }
+    if (readOnlySegment(stage)) continue;
+    return false;
+  }
+  return sawVerifier;
+}
+
+function knownSourceWriter(command) {
+  const list = unwrapCommandTokens(tokens(stripSinkRedirects(command)));
+  const head = baseName(list[0] || "").toLowerCase();
+  if (head === "cargo" && list[1] === "fmt" && !list.includes("--check")) return true;
+  if (head === "git" && DESTRUCTIVE_GIT.has(list[1])) return true;
+  if (head === "rustfmt") return !list.includes("--check") &&
+    !(list.includes("--emit") && list.includes("stdout"));
+  if (head === "gofmt") return list.includes("-w");
+  if (head === "black") return !list.includes("--check") && !list.includes("--diff");
+  if (head === "ruff" && !list.includes("--check") &&
+      (list[1] === "format" || list.includes("--fix"))) return true;
+  if (head === "prettier") return list.includes("--write") || list.includes("-w");
+  return false;
+}
+
+function temporaryOutput(target) {
+  const text = String(target || "");
+  const tmp = process.env.TMPDIR || "/tmp";
+  return text === "/dev/null" || text.startsWith("/tmp/") || text.startsWith(tmp + "/") ||
+    /(?:^|\/)(?:target|node_modules|dist|build)\//.test(text);
+}
+
+// A concrete workspace write, not merely a successful command. The proxy's
+// changed|unknown|unchanged field remains the protocol signal; diagnostics
+// use this stricter predicate so a build or `git add` cannot erase proof.
+export function workspaceWrite(name, body) {
+  const tool = String(name || body?.tool || "").toLowerCase();
+  if (EDIT_TOOLS.has(tool) || writeLikeName(tool)) return body?.mutation !== "unchanged";
+  if (!isShell(tool)) {
+    if (body?.mutated === true) return true;
+    // An unknown non-shell tool may be an MCP copy/upload/migrate. Known
+    // read-only tools are exempt; everything else is a possible writer so
+    // stale proof cannot survive it.
+    return !readOnlyToolName(tool);
+  }
+  const command = String(body?.command || "");
+  if (!command.trim()) return false;
+  if (knownSourceWriter(command)) return true;
+  const targets = shellWriteTargets(stripSinkRedirects(command)) || [];
+  if (targets.some((target) => !temporaryOutput(target))) return true;
+  // A proven build/test/staging command does not rewrite the source. Every
+  // other successful command is still treated as a possible writer; this is
+  // conservative, but it prevents an unknown generator from hiding a stale
+  // green result.
+  if (nonWorkspaceCommand(command)) return false;
+  if (verificationKind(command, body?.exit_code) !== null) return false;
+  return body?.mutation !== "unchanged";
+}
+
 export function didMutate(exec, command) {
   const name = String(exec?.name || "").toLowerCase();
-  if (EDIT_TOOLS.has(name)) return true;
+  if (EDIT_TOOLS.has(name) || writeLikeName(name)) return true;
   if (!isShell(name) || !command || !command.trim()) return false;
-  return !readOnlyShell(command);
+  return !readOnlyShell(command) || knownSourceWriter(command);
 }
 
 // One changed|unknown|unchanged classification for the local reminder state
@@ -1399,7 +1598,10 @@ export function mutationOutcome(note) {
     if (!isError) return "changed";
     return name === "edit" && PRE_WRITE_EDIT_CODES.has(errorCode) ? "unchanged" : "unknown";
   }
-  if (!isShell(name)) return note?.mutated === true ? "changed" : "unchanged";
+  if (!isShell(name)) {
+    if (note?.mutated === true || writeLikeName(name)) return isError ? "unknown" : "changed";
+    return "unchanged";
+  }
   // A designated verifier is a check, not a mutation. Keep its pass/fail
   // semantics for both success and failure, including background replay.
   if (verificationKind(command, 0) !== null) return "unchanged";
@@ -1535,6 +1737,7 @@ async function postJsonResult(base, path, body, timeoutMs, extraHeaders = scopeS
   try {
     const response = await fetch(`${base}${path}`, {
       method: "POST",
+      redirect: "error",
       headers: { "content-type": "application/json", ...(extraHeaders || {}) },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
@@ -1609,7 +1812,7 @@ function bridgeWarning(ctx, message) {
 }
 
 async function loadToolConfig(base) {
-  const response = await fetch(`${base}/jev/config`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+  const response = await fetch(`${base}/jev/config`, { redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const config = await response.json();
   if (!config || typeof config !== "object" || Array.isArray(config)) {
@@ -1622,7 +1825,7 @@ async function loadToolConfig(base) {
     }
     flags.workflow_mode = config.workflow_mode;
   }
-  for (const key of ["enable_consult_tool", "enable_doc_tools"]) {
+  for (const key of ["enable_consult_tool", "enable_doc_tools", "automatic_diagnostics"]) {
     if (!Object.hasOwn(config, key)) continue;
     if (typeof config[key] !== "boolean") throw new Error(`invalid ${key}`);
     flags[key] = config[key];
@@ -1642,6 +1845,10 @@ async function loadToolConfig(base) {
   }
   if (Object.hasOwn(config, "approval_assist_scope")) {
     flags.approval_assist_scope = parseApprovalScopes(config.approval_assist_scope);
+  } else if (Object.hasOwn(config, "approval_assist_scope_roots")) {
+    // jev-proxy's /jev/config wire shape lists roots as strings. Accept it
+    // alongside the config-file object shape.
+    flags.approval_assist_scope = parseApprovalScopes(config.approval_assist_scope_roots);
   }
   if (Object.keys(flags).length === 0) throw new Error("no tool configuration fields");
   return flags;
@@ -1654,6 +1861,11 @@ function parseApprovalScopes(value) {
   if (!Array.isArray(value)) return [];
   const out = [];
   for (const entry of value) {
+    if (typeof entry === "string") {
+      if (!entry.startsWith("/") || entry.includes("\0")) continue;
+      out.push({ root: entry, modes: ["write"] });
+      continue;
+    }
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const root = entry.root;
     if (typeof root !== "string" || !root.startsWith("/") || root.includes("\0")) continue;
@@ -3608,13 +3820,43 @@ function messageText(message) {
 
 // A shell observation whose exit status covers the whole command. Only an
 // `&&` list qualifies. A pipe, `||`, `;`, newline, or background `&` does not.
+// A failed check makes earlier positives stale even when a pipe or redirect
+// hid the verifier's own exit status. A failed build/staging command, or a
+// failed read-only inspection, is not evidence that source changed.
+function failureInvalidates(command, failed) {
+  if (!failed) return false;
+  if (readOnlyShell(command)) return false;
+  if (containsVerifier(command) || knownSourceWriter(command)) return true;
+  const targets = shellWriteTargets(stripSinkRedirects(command)) || [];
+  if (targets.some((target) => !temporaryOutput(target))) return true;
+  if (nonWorkspaceCommand(command)) return false;
+  // An unknown failed command may have written part of the workspace. Known
+  // network/inspection commands are excluded by nonWorkspaceSegment so a
+  // failed curl or status call does not erase unrelated proof.
+  return true;
+}
+
+function containsVerifier(command) {
+  const parts = andParts(command);
+  if (parts) return parts.some((part) => segmentVerifier(stripSinkRedirects(part), 0));
+  for (const group of pipelineGroups(command)) {
+    for (const stage of splitStages(group)) {
+      if (segmentVerifier(stripSinkRedirects(stage), 0)) return true;
+    }
+  }
+  return false;
+}
+
 export function verificationKind(command, exitCode) {
   if (typeof exitCode !== "number" || !Number.isInteger(exitCode)) return null;
   if (hasShellSubstitution(command)) return null;
   const parts = andParts(command);
   if (!parts || parts.length === 0) return null;
   let saw = false;
-  for (const part of parts) {
+  for (const rawPart of parts) {
+    // `2>&1` and `/dev/null` only merge or discard output; the command's
+    // exit status still covers the verifier.
+    const part = stripSinkRedirects(rawPart);
     if (!part.trim() || hasRedirect(part)) return null;
     if (segmentVerifier(part, 0)) saw = true;
     else if (!segmentReadOnly(part)) return null;
@@ -3673,9 +3915,19 @@ function segmentVerifier(segment, depth) {
   if (head === "cargo") return cargoVerifier(list);
   if (head === "nix") return nixVerifier(list, depth);
   if (head === "node") return nodeVerifier(list);
-  if (head === "check-local.sh" || head === "pytest" || head === "py.test") return true;
-  if ((head === "npm" || head === "pnpm" || head === "yarn") && list[1] === "test") return true;
+  if (head === "pytest" || head === "py.test") {
+    return !list.some((token) => ["--collect-only", "--co", "--setup-plan", "--fixtures"].includes(token));
+  }
+  if (head === "check-local.sh") return true;
+  if ((head === "npm" || head === "pnpm" || head === "yarn") &&
+      (list[1] === "test" || (list[1] === "run" && ["test", "check"].includes(list[2])))) return true;
   if (head === "go" && list[1] === "test") return true;
+  if (head === "make" && ["test", "check"].includes(list[1])) return true;
+  if (head === "python" || head === "python3") {
+    if (list[1] !== "-m") return false;
+    return ["pytest", "unittest"].includes(list[2]) &&
+      !list.some((token) => ["--collect-only", "--co", "--setup-plan", "--fixtures"].includes(token));
+  }
   return false;
 }
 
@@ -3706,6 +3958,8 @@ function cargoVerifier(list) {
       i += 1;
       continue;
     }
+    if (token === "nextest") return list[i + 1] === "run" && !list.includes("--no-run");
+    if (token === "test" && list.includes("--no-run")) return false;
     return token === "test" || token === "clippy" || token === "check";
   }
   return false;
@@ -3779,4 +4033,492 @@ function segmentReadOnly(segment) {
   const head = baseName(list[0] || "");
   if (["true", "pwd", "ls", "echo"].includes(head)) return true;
   return head === "git" && ["status", "diff", "log", "show"].includes(list[1]);
+}
+
+// Redact credential values, not whole lines. Ordinary security prose such
+// as "add a password reset screen" is task text, not a secret.
+export function redactDiagnostic(value) {
+  let text = String(value || "");
+  let redacted = false;
+  const sub = (pattern, replacement) => {
+    text = text.replace(pattern, (...args) => {
+      redacted = true;
+      return typeof replacement === "function" ? replacement(...args) : replacement;
+    });
+  };
+  sub(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/gi, "[redacted]");
+  // Header values may contain spaces and semicolons, so a credential
+  // header consumes the rest of the line. The optional quote covers JSON.
+  sub(/\b(authorization|cookie)\b["']?(\s*[:=]\s*)[^\r\n]*/gi,
+    (match, key, separator) => `${key}${separator}[redacted]`);
+  sub(/\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|private[_-]?key|client[_-]?secret)\b["']?(\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\r\n]+)/gi,
+    (match, key, separator) => `${key}${separator}[redacted]`);
+  sub(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/g, "Bearer [redacted]");
+  sub(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA|xox[baprs]-|glpat-)[A-Za-z0-9_-]{6,}/g, "[redacted]");
+  sub(/\/\/[^/\s@]+@/g, "//[redacted]@");
+  text = text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim();
+  return { text, redacted };
+}
+
+// Commands and paths contextualize an observation. Neither chat text nor
+// an argument without an observed result is proof of completion.
+function diagnosticText(text, bytes) {
+  return clipUtf8(redactDiagnostic(text).text, bytes);
+}
+
+function evidenceText(text, bytes) {
+  return clipExcerpt(redactDiagnostic(text).text, bytes);
+}
+
+function taskDiagnostics(registration) {
+  const tasks = new WeakMap();
+  const starts = new WeakMap();
+  const off = new WeakSet();
+  const skipRestore = new WeakSet();
+  const unreadable = new WeakSet();
+  const enabled = (flags) => flags?.automatic_diagnostics === true &&
+    flags.workflow_mode === "advisory";
+  const key = (agent) => agent?.session || agent;
+  const unavailable = { status: "unavailable", summary: "Jev diagnostic unavailable" };
+
+  function checkpoint(task) {
+    if (task.cancelled || !process.env.DSH_JEV_DIAGNOSTIC_DIR) return;
+    task.progress = task.detect.snapshot();
+    task.pendingWriter = task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite);
+    task.saveFailed = !saveDiagnostic(task);
+  }
+
+  // A checkpoint is local history. Unobserved writes during downtime make
+  // its evidence and verdict ineligible for a new acceptance decision.
+  function current(agent) {
+    const active = tasks.get(key(agent));
+    if (active || skipRestore.has(key(agent)) || !enabled(registration.config) || !agent || off.has(key(agent)) ||
+        agent.session?.header?.delegationDepth > 0) return active;
+    const headers = scopeHeadersFromAgent(agent);
+    if (!headers) return;
+    if (!process.env.DSH_JEV_DIAGNOSTIC_DIR || unreadable.has(key(agent))) return;
+    const saved = readDiagnostic(headers);
+    if (saved === undefined) {
+      // The checkpoint may contain an opt-out. Require explicit permission
+      // before sending a goal, even if the storage recovers on its own.
+      unreadable.add(key(agent));
+      return;
+    }
+    if (saved?.off) {
+      off.add(key(agent));
+      return;
+    }
+    if (!saved) return;
+    if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
+    const writers = Array.isArray(saved.pendingWriters) ? saved.pendingWriters : [];
+    const task = {
+      ...saved, headers, restored: true, ready: Promise.resolve(),
+      jobs: new Map(writers.map((id) => [id, { inherited: true, mayWrite: true }])),
+      detect: createProgressDetector(saved.progress, saved.sourceRevision),
+      unknownWriter: saved.pendingWriter === true && writers.length === 0,
+      historicalOutcome: saved.outcome, outcome: null,
+    };
+    tasks.set(key(agent), task);
+    return task;
+  }
+
+  async function ask(task, kind, context = "", items = []) {
+    if (task.cancelled || !enabled(registration.config)) return unavailable;
+    const body = {
+      kind, goal: task.goal, partial_goal: task.partial,
+      requirements: task.requirements, plan: task.plan,
+      evidence: kind === "triage" || kind === "plan_review" ? [] :
+        kind === "course_check" ? task.trace : selectEvidence(task, items, kind),
+      context: diagnosticText(context, 4000), items,
+    };
+    const response = await postJson(registration.base, "/jev/diagnose", body, MODEL_TIMEOUT_MS, task.headers);
+    return response?.status ? response : unavailable;
+  }
+
+  async function reviewPlan(task, plan) {
+    task.plan = plan;
+    task.phase = "plan_review";
+    checkpoint(task);
+    const verdict = await ask(task, "plan_review");
+    if (task.plan !== plan || task.cancelled) return;
+    task.phase = "monitor";
+    task.planStatus = verdict.status;
+    checkpoint(task);
+    if (verdict.status === "incomplete" && !task.partial) {
+      task.notice = "Plan review: " + diagnosticText(verdict.summary, 1000);
+    }
+  }
+
+  async function prepare(task) {
+    const triage = await ask(task, "triage");
+    task.classification = triage.classification || triage.status;
+    if (task.cancelled || triage.status !== "ready" || !Array.isArray(triage.requirements) || !triage.plan) {
+      task.phase = triage.status;
+      checkpoint(task);
+      return;
+    }
+    task.requirements = triage.requirements;
+    await reviewPlan(task, task.workerPlan || triage.plan);
+  }
+
+  function resume(task, turn) {
+    task.turn = turn;
+    task.restored = false;
+    task.resumed = true;
+    task.finished = false;
+    if (task.phase === "triage" || task.phase === "unavailable") task.ready = prepare(task);
+    else if (task.phase === "plan_review" || task.planStatus === "unavailable") {
+      task.ready = reviewPlan(task, task.plan);
+    } else if (task.requirements.length) task.phase = "monitor";
+    checkpoint(task);
+  }
+
+  function isContinuation(text) {
+    return /^(?:continue|resume|продолжай|продолжи|продолжить)[.!]?$/iu.test(String(text || "").trim());
+  }
+
+  function begin(agent, text, step, turn) {
+    const headers = scopeHeadersFromAgent(agent);
+    if (!enabled(registration.config) || !headers || off.has(key(agent)) || agent.session?.header?.delegationDepth > 0) return;
+    const previous = current(agent);
+    if (off.has(key(agent)) || unreadable.has(key(agent))) return;
+    // DSH opens a new turn for an explicit continuation after resume.
+    // Only an unambiguous owner continuation can inherit the previous goal.
+    if (previous?.restored) {
+      if (step === 1 && isContinuation(text)) {
+        resume(previous, turn);
+        return;
+      }
+      // A bare step or tool continuation does not give permission to resume
+      // or to certify empty evidence.
+      if (!String(text || "").trim()) return;
+    }
+    if (previous && step > 1 && previous.turn === turn) {
+      // Preserve same-turn steering, but discard observations made against
+      // the old request. A new turn starts a fresh task.
+      text = previous.goal + "\nUser update:\n" + text;
+    }
+    if (previous) previous.cancelled = true;
+    if (registration.controlToken) headers["x-jev-control-token"] = registration.controlToken;
+    const redactedGoal = redactDiagnostic(text);
+    const goal = clipUtf8(redactedGoal.text, 8000);
+    if (!goal) return;
+    const task = {
+      headers, goal, turn, partial: Buffer.byteLength(redactedGoal.text) > 8000 || redactedGoal.redacted ||
+        (step > 1 && !!previous?.partial),
+      requirements: [], plan: "", evidence: [], revision: 0, seq: 0,
+      // A new goal does not stop older background writes. A completion
+      // releases the writer but its output belongs to the previous goal.
+      unknownWriter: previous?.unknownWriter,
+      jobs: new Map([...(previous?.jobs || [])].filter(([, job]) => job.mayWrite)
+        .map(([id, job]) => [id, { ...job, inherited: true }])),
+      trace: [], sourceRevision: 0, detect: createProgressDetector(), phase: "triage",
+    };
+    tasks.set(key(agent), task);
+    checkpoint(task);
+    task.ready = prepare(task);
+  }
+
+  function checkProgress(task, signal) {
+    if (task.checking || task.finished) return;
+    const revision = task.sourceRevision;
+    task.checking = true;
+    task.ready.then(async () => {
+      if (revision !== task.sourceRevision || task.finished || task.cancelled) return;
+      const answer = await ask(task, "course_check", signal);
+      if (revision !== task.sourceRevision || task.finished || task.cancelled) return;
+      task.course = answer.status;
+      checkpoint(task);
+      if (answer.status === "advise") {
+        task.notice = `Course check (${signal}). ${diagnosticText(answer.summary, 1000)}`;
+      }
+    }).finally(() => { task.checking = false; });
+  }
+
+  function observe(exec, result) {
+    const task = tasks.get(key(exec.agent));
+    if (!task || task.cancelled || exec.name.startsWith("jev_")) return;
+    const name = String(exec.name).toLowerCase();
+    const args = argsOf(exec);
+    const start = starts.get(exec);
+    const late = start && start.task !== task;
+    if (late && !isShell(name) && name !== "job_output" && !EDIT_TOOLS.has(name)) return;
+    const dispatched = !!start;
+    const origin = name === "job_output" ? task.jobs.get(jobIdOf(exec)) : start;
+    const priorWriters = isShell(name) && task.jobs.size >= 64
+      ? [...task.jobs.values()].filter(job => job.mayWrite) : [];
+    const body = backgroundJobBody(exec, result, task.jobs, 64, !dispatched);
+    if (priorWriters.some(job => !Array.from(task.jobs.values()).includes(job))) task.unknownWriter = true;
+    if (!body) return;
+    if (name === "job_output" && (!origin || body.tool !== "bash")) return;
+    if (isShell(name) && body.exit_code == null) {
+      const job = task.jobs.get(result?.value?.jobId || backgroundLaunch(resultText(result)));
+      if (job) {
+        job.revision = start?.revision;
+        job.inherited = !!late;
+        job.mayWrite = workspaceWrite(name, body);
+      }
+    }
+    if (name === "todo_write" || name === "exit_plan_mode") {
+      const plan = diagnosticText(args.plan || JSON.stringify(args.todos), 8000);
+      if (plan && !result?.isError && task.workerPlan !== plan) {
+        task.workerPlan = plan;
+        // A todo status flip is not a new plan. Only an explicit plan exit
+        // starts another review; prepare() uses the latest worker plan.
+        if (name === "exit_plan_mode" && task.requirements.length && task.plan !== plan) {
+          task.ready = task.ready.then(() => {
+            if (task.requirements.length && task.plan !== plan && task.workerPlan === plan) {
+              return reviewPlan(task, plan);
+            }
+          });
+        }
+      }
+      return;
+    }
+    const failed = result?.isError === true || (body.exit_code != null && body.exit_code !== 0);
+    const write = workspaceWrite(name, body);
+    if (isShell(body.tool) && failureInvalidates(body.command, failed)) {
+      task.evidence = [];
+      task.outcome = null;
+      task.finished = false;
+    }
+    // Only a concrete workspace write invalidates evidence. Builds,
+    // staging, commits and verifier pipelines leave the source intact.
+    if (write) {
+      task.revision++;
+      task.evidence = [];
+      task.outcome = null;
+      task.finished = false;
+    }
+    if (late || origin?.inherited) {
+      if (origin?.inherited) {
+        task.jobs.delete(jobIdOf(exec));
+        if (!Array.from(task.jobs.values()).some((job) => job.mayWrite)) task.unknownWriter = false;
+      }
+      checkpoint(task);
+      return;
+    }
+    if (origin && origin.revision !== task.revision && !write) return;
+
+    const verifier = isShell(body.tool) && verificationKind(body.command, body.exit_code);
+    const changed = write || (verifier && !failed);
+    if (changed) {
+      task.sourceRevision++;
+      task.trace = [];
+      task.notice = null;
+      task.course = null;
+    }
+    const signal = task.detect({ name, arguments: args, result, failed, revision: task.sourceRevision });
+    const text = resultText(result).replace(/\[(?:exit code|status):[^\]\n]+\]\s*$/i, "").trim();
+    const content = evidenceText(text, 1550);
+    let observation = "";
+    let proof = false;
+    if (!dispatched) {
+      observation = "Policy denied or cancelled this tool before dispatch.";
+    } else if (result?.content?.some(block => block.type === "image")) {
+      // Only a digest of the visual state is useful to the course judge.
+      // An attachment or screenshot marker cannot prove an outcome.
+      const block = result.content.find(block => block.type === "image");
+      const data = block.attachment?.attachmentId || block.data;
+      if (typeof data === "string" || data instanceof Uint8Array) {
+        observation = "Image state " + createHash("sha256").update(data).digest("hex").slice(0, 16);
+      }
+    } else if (content && content !== "[redacted]") {
+      if (isShell(body.tool) && body.exit_code != null) {
+        const inspection = body.mutation === "unchanged";
+        const echoed = /\b(?:echo|printf)\b/i.test(body.command);
+        // A bare echo/printf is never proof. An echo suffix after a real
+        // verifier is covered by that verifier's exit status, but the echoed
+        // text itself is omitted from the citation.
+        const display = echoed
+          ? body.command.replace(/\s*(?:&&|\|\|)\s*(?:echo|printf)\b[^\n]*$/i, "").trim()
+          : body.command;
+        if (verifier && !failed && echoed) {
+          observation = `${diagnosticText(display || body.command, 380)} [exit ${body.exit_code}]`;
+          proof = true;
+        } else if (verifier || (inspection && !echoed)) {
+          observation = `${diagnosticText(body.command, 380)} [exit ${body.exit_code}]\n${content}`;
+          proof = !failed;
+        }
+      } else if ((FS_SEARCH_TOOLS.has(name) && !EDIT_TOOLS.has(name)) || name === "web_fetch") {
+        observation = `${diagnosticText(fsOperands(exec).join(" "), 320)}\n${content}`;
+        proof = !failed;
+      }
+    }
+    // A quiet verifier can still prove its exit status even when its
+    // captured content is empty or was fully redacted.
+    if (!observation && verifier && !failed && body.exit_code === 0) {
+      observation = `${diagnosticText(body.command, 380)} [exit 0]`;
+      proof = true;
+    }
+    if (!observation && failed) observation = content || "Tool failed.";
+    if (!observation && isShell(body.tool) && args.description) {
+      // Distinguish different GUI hypotheses between identical screenshots.
+      // An agent-supplied description can only contextualize a course check.
+      observation = "Unverified action description: " + diagnosticText(args.description, 320);
+    }
+    if (!observation && signal) observation = signal;
+    if (observation) {
+      if (proof && (task.unknownWriter || Array.from(task.jobs.values()).some(job => job.mayWrite))) proof = false;
+      const entry = { id: `r${task.revision}-${++task.seq}`, tool: body.tool, text: observation, ok: proof };
+      task.trace.push(entry);
+      if (task.trace.length > 12) task.trace.shift();
+      if (proof || (dispatched && failed && (body.mutation === "unchanged" || containsVerifier(body.command)))) {
+        task.outcome = null;
+        task.finished = false;
+        recordEvidence(task, entry, (verifier || containsVerifier(body.command)) ? body.command : "");
+      }
+    }
+    checkpoint(task);
+    if (signal) checkProgress(task, signal);
+  }
+
+  async function finish(agent) {
+    const task = tasks.get(key(agent));
+    if (!task || task.finished || task.restored) return;
+    await task.ready;
+    if (task.cancelled || !task.requirements.length) return;
+    if (task.resumed && task.evidence.length === 0) {
+      task.phase = "monitor";
+      task.notice = "Resume needs a fresh observation or check before acceptance.";
+      checkpoint(task);
+      return;
+    }
+    task.finished = true;
+    task.phase = "acceptance";
+    const revision = task.revision;
+    const evidence = task.evidence;
+    const response = await ask(task, "acceptance", task.claim);
+    if (revision === task.revision && task.evidence === evidence && !task.cancelled) {
+      task.phase = "settled";
+      task.outcome = response;
+      checkpoint(task);
+    }
+  }
+
+  const descriptions = {
+    acceptance: "Check each owner requirement against observed current tool results.",
+    fact_check: "Check the supplied claims (items) against observed sources.",
+    review: "Review observed changes and checks against the task or supplied criteria (items).",
+    context: "Select relevant sources from supplied items or observed results.",
+    search_relevance: "Assess relevance of candidate search results (items) for the owner request.",
+  };
+  const tools = Object.entries(descriptions).map(([kind, description]) =>
+    tool("jev_" + kind, description, kind === "acceptance" ? {} : {
+      context: { type: "string" },
+      items: { type: "array", items: { type: "string" }, maxItems: 24 },
+    }, kind === "fact_check" ? ["items"] : [], async (args, run) => {
+      const task = current(run?.agent);
+      if (!task) return { verdict: "unavailable", summary: "No active owner task.", findings: [] };
+      await task.ready;
+      if (task.resumed && task.evidence.length === 0) {
+        return { verdict: "unavailable", summary: "Resume needs a fresh observation or check.", findings: [] };
+      }
+      const items = kind === "acceptance" ? [] : (args?.items || []).map((item) => diagnosticText(item, 1600));
+      const revision = task.revision;
+      const evidence = task.evidence;
+      const response = await ask(task, kind, kind === "acceptance" ? task.claim : args?.context, items);
+      if (task.cancelled || task.revision !== revision || task.evidence !== evidence) {
+        return { verdict: "unavailable", summary: "Workspace or goal changed.", findings: [] };
+      }
+      const findings = response.items || [];
+      return {
+        verdict: response.status, findings,
+        summary: [kind === "acceptance" && acceptanceCounts(response), response.summary,
+          ...findings.map(formatItem)].filter(Boolean).join("\n"),
+      };
+    }, ["verdict", "summary", "findings"]));
+
+  function acceptanceCounts(result) {
+    if (result?.status !== "incomplete") return "";
+    const count = status => (result.items || []).filter(item => item.status === status).length;
+    const defects = count("defect");
+    return `defect=${defects}  missing=${count("missing")}  uncertain=${count("uncertain")}` +
+      (defects ? "" : "  Incomplete evidence or coverage does not establish a defect.");
+  }
+
+  function formatItem({ item, status, feedback, evidence }) {
+    return [status, item, evidence?.length && `[${evidence.join(", ")}]`, feedback].filter(Boolean).join(" ");
+  }
+  function clear(agent) {
+    const task = tasks.get(key(agent));
+    if (task) task.cancelled = true;
+    tasks.delete(key(agent));
+  }
+  return {
+    enabled, tools, begin, observe, finish, clear,
+    dispatch(exec) {
+      const task = tasks.get(key(exec.agent));
+      if (task) starts.set(exec, { task, revision: task.revision });
+    },
+    claim(session, message) {
+      const task = tasks.get(session);
+      if (task) task.claim = diagnosticText(messageText(message), 4000);
+    },
+    control(agent, command) {
+      if (!agent) return;
+      if (command === "status") return;
+      const scope = key(agent);
+      const headers = scopeHeadersFromAgent(agent);
+      const persistent = !!process.env.DSH_JEV_DIAGNOSTIC_DIR;
+      unreadable.delete(scope);
+      if (command === "off" || command === "reset") {
+        clear(agent);
+        skipRestore.add(scope);
+      }
+      if (command === "off") {
+        off.add(scope);
+        return !persistent || (!!headers && saveDiagnostic({ headers, off: true }));
+      }
+      const wasOff = off.delete(scope);
+      if (!persistent) return;
+      if (command === "reset" || wasOff) {
+        skipRestore.add(scope);
+        return !!headers && removeDiagnostic(headers);
+      }
+      if (!headers || !enableDiagnostic(headers)) {
+        skipRestore.add(scope);
+        return false;
+      }
+    },
+    inject(agent, decision, turn) {
+      const task = current(agent);
+      if (!task) return decision;
+      return Promise.resolve(decision).then((step) => {
+        const userText = (step?.messages || [])
+          .filter((message) => message?.source?.kind === "user")
+          .map(messageText).join("\n");
+        if (step?.kind === "enter" && task.restored && task.turn === turn &&
+            !task.cancelled && isContinuation(userText)) {
+          resume(task, turn);
+        }
+        if (step?.kind !== "enter" || !task.notice || task.cancelled || task.finished) return step;
+        const note = userNotice(task.notice);
+        task.notice = null;
+        return { ...step, messages: [...step.messages, note] };
+      });
+    },
+    status(agent) {
+      const task = current(agent);
+      if (!task && unreadable.has(key(agent))) {
+        return ["automatic=paused  Cannot read diagnostic checkpoint. Use /jev on or /jev reset to resume."];
+      }
+      if (!task) return enabled(registration.config) ? [off.has(key(agent)) ? "automatic=off" : "automatic=idle"] : [];
+      const outcome = task.outcome?.status || (task.phase === "unavailable" ? "unavailable" : "pending");
+      return [
+        `automatic=${task.phase}  triage=${task.classification || "pending"}  requirements=${task.requirements.length}`,
+        `plan=${task.planStatus || "pending"}  course=${task.course || "idle"}  evidence=${task.evidence.length}`,
+        `acceptance=${outcome}`,
+        acceptanceCounts(task.outcome),
+        task.saveFailed && "checkpoint unavailable",
+        (task.unknownWriter || Array.from(task.jobs.values()).some((job) => job.mayWrite)) &&
+          "Unresolved background writer. Current observations cannot certify completion.",
+        task.historicalCount && `historical evidence=${task.historicalCount} (requires recheck)`,
+        task.historicalOutcome && `historical acceptance=${task.historicalOutcome.status}`,
+        acceptanceCounts(task.historicalOutcome),
+        diagnosticText((task.historicalOutcome?.items || []).map(formatItem).join("\n"), 1000),
+        diagnosticText([task.outcome?.summary, ...(task.outcome?.items || []).map(formatItem)].join("\n"), 3000),
+      ].filter(Boolean);
+    },
+  };
 }

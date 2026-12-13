@@ -255,7 +255,8 @@ test("approval assist answers only live pre-execute sightings and fails closed",
   const scopedConfig = {
     approval_assist: "assist",
     approval_assist_max_grants: 2,
-    approval_assist_scope: [{ root: SCRATCH_DIR, modes: ["write"] }],
+    // The real /jev/config wire shape from jev-proxy lists roots as strings.
+    approval_assist_scope_roots: [SCRATCH_DIR],
   };
   const preExecuteBodies = [];
   globalThis.fetch = async (url, init) => {

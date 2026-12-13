@@ -109,6 +109,9 @@ enforce_pinned_model = "warn"
 # Opt in with "staged" to require requirements and plan approval on complex
 # tasks. Safety blocks apply in every workflow mode.
 workflow_mode = "off"
+# Set workflow_mode = "advisory" and opt in below for automatic DSH checks.
+# Sends the task and selected observations to the configured review and judge routes.
+automatic_diagnostics = false
 require_plan_before_write = true
 consecutive_stop_escalate = 3
 

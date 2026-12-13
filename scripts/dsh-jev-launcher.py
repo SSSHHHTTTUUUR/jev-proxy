@@ -33,6 +33,16 @@ def stop(process):
             process.wait()
 
 
+def loader_path():
+    """Use the host loader when the binary was built for a foreign sysroot."""
+    for candidate in ("/lib64/ld-linux-x86-64.so.2",
+                      "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                      "/usr/lib64/ld-linux-x86-64.so.2"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
 def endpoint(process, port_file, log):
     local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + 6
@@ -123,6 +133,8 @@ def main(args):
     for path, label in (
         (RUNTIME / "jev-proxy", "proxy binary"),
         (RUNTIME / "jev-bridge.mjs", "bridge"),
+        (RUNTIME / "jev-progress.mjs", "progress detector"),
+        (RUNTIME / "jev-evidence.mjs", "evidence manager"),
         (CONFIG / "jev.toml", "config"),
     ):
         if not path.is_file() or (path.stat().st_mode & 0o022):
@@ -141,6 +153,7 @@ def main(args):
             raise ValueError(f"{KEYS[name]} is empty")
         proxy_env[name] = value.strip()
     dsh_env.update(
+        DSH_JEV_DIAGNOSTIC_DIR=str(TUI_HOME.parent / "diagnostics"),
         OPENCODE_API_KEY="jev-proxy-local",
         NO_PROXY="localhost,127.0.0.1,::1",
         no_proxy="localhost,127.0.0.1,::1",
@@ -155,8 +168,9 @@ def main(args):
         control.write_text(token)
         port = temp / "port"
         patch = temp / "patch.yml"
-        command = [
-            "/usr/lib64/ld-linux-x86-64.so.2", RUNTIME / "jev-proxy",
+        loader = loader_path()
+        command = ([loader] if loader else []) + [
+            str(RUNTIME / "jev-proxy"),
             "--listen", "127.0.0.1:0", "--port-file", port,
             "--control-token-file", control, "--config", CONFIG / "jev.toml",
         ]

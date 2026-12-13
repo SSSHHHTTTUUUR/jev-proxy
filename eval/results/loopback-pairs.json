@@ -1,0 +1,110 @@
+[
+  {
+    "repeat": 0,
+    "mode": "baseline",
+    "elapsedMs": 2527,
+    "calls": [],
+    "checkpoint": null
+  },
+  {
+    "repeat": 0,
+    "mode": "diagnostics",
+    "elapsedMs": 2518,
+    "calls": [
+      "triage",
+      "plan_review",
+      "acceptance"
+    ],
+    "checkpoint": "pass"
+  },
+  {
+    "repeat": 1,
+    "mode": "diagnostics",
+    "elapsedMs": 2484,
+    "calls": [
+      "triage",
+      "plan_review",
+      "acceptance"
+    ],
+    "checkpoint": "pass"
+  },
+  {
+    "repeat": 1,
+    "mode": "baseline",
+    "elapsedMs": 4292,
+    "calls": [],
+    "checkpoint": null
+  },
+  {
+    "repeat": 2,
+    "mode": "baseline",
+    "elapsedMs": 2508,
+    "calls": [],
+    "checkpoint": null
+  },
+  {
+    "repeat": 2,
+    "mode": "diagnostics",
+    "elapsedMs": 2459,
+    "calls": [
+      "triage",
+      "plan_review",
+      "acceptance"
+    ],
+    "checkpoint": "pass"
+  },
+  {
+    "repeat": 3,
+    "mode": "diagnostics",
+    "elapsedMs": 2495,
+    "calls": [
+      "triage",
+      "plan_review",
+      "acceptance"
+    ],
+    "checkpoint": "pass"
+  },
+  {
+    "repeat": 3,
+    "mode": "baseline",
+    "elapsedMs": 2465,
+    "calls": [],
+    "checkpoint": null
+  },
+  {
+    "repeat": 4,
+    "mode": "baseline",
+    "elapsedMs": 2472,
+    "calls": [],
+    "checkpoint": null
+  },
+  {
+    "repeat": 4,
+    "mode": "diagnostics",
+    "elapsedMs": 2511,
+    "calls": [
+      "triage",
+      "plan_review",
+      "acceptance"
+    ],
+    "checkpoint": "pass"
+  },
+  {
+    "repeat": 5,
+    "mode": "diagnostics",
+    "elapsedMs": 2496,
+    "calls": [
+      "triage",
+      "plan_review",
+      "acceptance"
+    ],
+    "checkpoint": "pass"
+  },
+  {
+    "repeat": 5,
+    "mode": "baseline",
+    "elapsedMs": 2610,
+    "calls": [],
+    "checkpoint": null
+  }
+]

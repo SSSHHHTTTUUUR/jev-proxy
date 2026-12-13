@@ -1,0 +1,441 @@
+{
+  "confirmation": {
+    "pairs": 4,
+    "wins": 1,
+    "losses": 0,
+    "acceptance_precision": 0.75,
+    "acceptance_precision_wilson_95": [
+      0.3006418400969081,
+      0.954412739704631
+    ],
+    "acceptance_recall": 1.0,
+    "acceptance_recall_wilson_95": [
+      0.43850296436068026,
+      0.9999999999999999
+    ],
+    "delta": 0.25,
+    "sign_test_p": 1.0,
+    "arms": {
+      "baseline": {
+        "solved": 0,
+        "solved_wilson_95": [
+          0,
+          0.4898908403969213
+        ],
+        "truncated": 4,
+        "solved_draft": 0,
+        "recovered": 0,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 49583,
+        "solution_ms": 49583
+      },
+      "advisory": {
+        "solved": 1,
+        "solved_wilson_95": [
+          0.04558726029536886,
+          0.6993581599030918
+        ],
+        "truncated": 5,
+        "solved_draft": 0,
+        "recovered": 1,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 4,
+        "elapsed_ms": 62295,
+        "solution_ms": 60792
+      }
+    },
+    "calls": {
+      "triage_ready": 4,
+      "plan_review_pass": 4,
+      "draft_acceptance_incomplete": 4,
+      "acceptance_incomplete": 4
+    },
+    "complex_trials": 2,
+    "complex_triaged": 2,
+    "acceptance_issue_detection": {
+      "TP": 3,
+      "FP": 1
+    },
+    "draft_issue_detection": {
+      "TP": 4
+    },
+    "receipts": {
+      "worker": {
+        "calls": 16,
+        "input": 8936,
+        "output": 11564,
+        "cost": 0,
+        "list": 0.0082788
+      },
+      "decisions": {
+        "calls": 16,
+        "input_tokens": 27388,
+        "output_tokens": 2745,
+        "cost": 0.001150296
+      },
+      "extraction": {
+        "calls": 4,
+        "input_tokens": 922,
+        "output_tokens": 863,
+        "cost": 0
+      }
+    },
+    "item_statuses": {
+      "draft_acceptance": {
+        "defect": 6,
+        "missing": 11
+      },
+      "acceptance": {
+        "defect": 8,
+        "missing": 9
+      }
+    },
+    "missing": {},
+    "overhead": 0.25637819413912033
+  },
+  "development": {
+    "pairs": 4,
+    "wins": 1,
+    "losses": 1,
+    "acceptance_precision": 0.75,
+    "acceptance_precision_wilson_95": [
+      0.3006418400969081,
+      0.954412739704631
+    ],
+    "acceptance_recall": 1.0,
+    "acceptance_recall_wilson_95": [
+      0.43850296436068026,
+      0.9999999999999999
+    ],
+    "delta": 0.0,
+    "sign_test_p": 1.0,
+    "arms": {
+      "baseline": {
+        "solved": 1,
+        "solved_wilson_95": [
+          0.04558726029536886,
+          0.6993581599030918
+        ],
+        "truncated": 4,
+        "solved_draft": 0,
+        "recovered": 1,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 49179,
+        "solution_ms": 49179
+      },
+      "advisory": {
+        "solved": 1,
+        "solved_wilson_95": [
+          0.04558726029536886,
+          0.6993581599030918
+        ],
+        "truncated": 3,
+        "solved_draft": 0,
+        "recovered": 1,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 48095,
+        "solution_ms": 46651
+      }
+    },
+    "calls": {
+      "triage_ready": 4,
+      "plan_review_pass": 4,
+      "acceptance_incomplete": 4
+    },
+    "complex_trials": 2,
+    "complex_triaged": 2,
+    "acceptance_issue_detection": {
+      "TP": 3,
+      "FP": 1
+    },
+    "draft_issue_detection": {},
+    "receipts": {
+      "worker": {
+        "calls": 16,
+        "input": 10030,
+        "output": 10477,
+        "cost": 0,
+        "list": 0.0077907
+      },
+      "decisions": {
+        "calls": 12,
+        "input_tokens": 17082,
+        "output_tokens": 2294,
+        "cost": 0.000717444
+      },
+      "extraction": {
+        "calls": 4,
+        "input_tokens": 922,
+        "output_tokens": 994,
+        "cost": 0
+      }
+    },
+    "item_statuses": {},
+    "missing": {},
+    "overhead": -0.022041928465401872
+  },
+  "followup": {
+    "pairs": 4,
+    "wins": 2,
+    "losses": 0,
+    "acceptance_precision": 0.5,
+    "acceptance_precision_wilson_95": [
+      0.15003898774401986,
+      0.8499610122559802
+    ],
+    "acceptance_recall": 1.0,
+    "acceptance_recall_wilson_95": [
+      0.3423802239546494,
+      1
+    ],
+    "delta": 0.5,
+    "sign_test_p": 0.5,
+    "arms": {
+      "baseline": {
+        "solved": 0,
+        "solved_wilson_95": [
+          0,
+          0.4898908403969213
+        ],
+        "truncated": 6,
+        "solved_draft": 0,
+        "recovered": 0,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 62975,
+        "solution_ms": 62975
+      },
+      "advisory": {
+        "solved": 2,
+        "solved_wilson_95": [
+          0.15003898774401986,
+          0.8499610122559802
+        ],
+        "truncated": 2,
+        "solved_draft": 0,
+        "recovered": 2,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 4,
+        "elapsed_ms": 41334,
+        "solution_ms": 39913
+      }
+    },
+    "calls": {
+      "triage_ready": 4,
+      "plan_review_pass": 4,
+      "draft_acceptance_incomplete": 4,
+      "acceptance_incomplete": 4
+    },
+    "complex_trials": 2,
+    "complex_triaged": 2,
+    "acceptance_issue_detection": {
+      "FP": 2,
+      "TP": 2
+    },
+    "draft_issue_detection": {
+      "TP": 4
+    },
+    "receipts": {
+      "worker": {
+        "calls": 16,
+        "input": 9892,
+        "output": 10638,
+        "cost": 0,
+        "list": 0.0078666
+      },
+      "decisions": {
+        "calls": 16,
+        "input_tokens": 26071,
+        "output_tokens": 3183,
+        "cost": 0.001094982
+      },
+      "extraction": {
+        "calls": 4,
+        "input_tokens": 922,
+        "output_tokens": 857,
+        "cost": 0
+      }
+    },
+    "item_statuses": {},
+    "missing": {},
+    "overhead": -0.3436443032949583
+  },
+  "holdout": {
+    "pairs": 4,
+    "wins": 1,
+    "losses": 0,
+    "acceptance_precision": 0.5,
+    "acceptance_precision_wilson_95": [
+      0.15003898774401986,
+      0.8499610122559802
+    ],
+    "acceptance_recall": 1.0,
+    "acceptance_recall_wilson_95": [
+      0.3423802239546494,
+      1
+    ],
+    "delta": 0.25,
+    "sign_test_p": 1.0,
+    "arms": {
+      "baseline": {
+        "solved": 1,
+        "solved_wilson_95": [
+          0.04558726029536886,
+          0.6993581599030918
+        ],
+        "truncated": 4,
+        "solved_draft": 0,
+        "recovered": 1,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 46386,
+        "solution_ms": 46386
+      },
+      "advisory": {
+        "solved": 2,
+        "solved_wilson_95": [
+          0.15003898774401986,
+          0.8499610122559802
+        ],
+        "truncated": 4,
+        "solved_draft": 0,
+        "recovered": 2,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 48883,
+        "solution_ms": 47476
+      }
+    },
+    "calls": {
+      "triage_ready": 4,
+      "plan_review_pass": 4,
+      "acceptance_incomplete": 4
+    },
+    "complex_trials": 2,
+    "complex_triaged": 2,
+    "acceptance_issue_detection": {
+      "FP": 2,
+      "TP": 2
+    },
+    "draft_issue_detection": {},
+    "receipts": {
+      "worker": {
+        "calls": 16,
+        "input": 12048,
+        "output": 9720,
+        "cost": 0,
+        "list": 0.0076392
+      },
+      "decisions": {
+        "calls": 12,
+        "input_tokens": 16210,
+        "output_tokens": 2222,
+        "cost": 0.00068082
+      },
+      "extraction": {
+        "calls": 4,
+        "input_tokens": 1018,
+        "output_tokens": 933,
+        "cost": 0
+      }
+    },
+    "item_statuses": {},
+    "missing": {},
+    "overhead": 0.05383089725348156
+  },
+  "pilot": {
+    "pairs": 4,
+    "wins": 0,
+    "losses": 0,
+    "acceptance_precision": 1.0,
+    "acceptance_precision_wilson_95": [
+      0.5101091596030786,
+      0.9999999999999999
+    ],
+    "acceptance_recall": 1.0,
+    "acceptance_recall_wilson_95": [
+      0.5101091596030786,
+      0.9999999999999999
+    ],
+    "delta": 0.0,
+    "sign_test_p": 1.0,
+    "arms": {
+      "baseline": {
+        "solved": 0,
+        "solved_wilson_95": [
+          0,
+          0.4898908403969213
+        ],
+        "truncated": 7,
+        "solved_draft": 1,
+        "recovered": 0,
+        "regressed": 1,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 84683,
+        "solution_ms": 84683
+      },
+      "advisory": {
+        "solved": 0,
+        "solved_wilson_95": [
+          0,
+          0.4898908403969213
+        ],
+        "truncated": 8,
+        "solved_draft": 0,
+        "recovered": 0,
+        "regressed": 0,
+        "blocked": 0,
+        "notices": 0,
+        "elapsed_ms": 85299,
+        "solution_ms": 82920
+      }
+    },
+    "calls": {
+      "triage_ready": 4,
+      "plan_review_pass": 4,
+      "acceptance_incomplete": 4
+    },
+    "complex_trials": 2,
+    "complex_triaged": 2,
+    "acceptance_issue_detection": {
+      "TP": 4
+    },
+    "draft_issue_detection": {},
+    "receipts": {
+      "worker": {
+        "calls": 16,
+        "input": 2492,
+        "output": 19168,
+        "cost": 0,
+        "list": 0.0118746
+      },
+      "decisions": {
+        "calls": 12,
+        "input_tokens": 16708,
+        "output_tokens": 2349,
+        "cost": 0.000701736
+      },
+      "extraction": {
+        "calls": 4,
+        "input_tokens": 922,
+        "output_tokens": 1076,
+        "cost": 0
+      }
+    },
+    "item_statuses": {},
+    "missing": {},
+    "overhead": 0.00727418726308704
+  }
+}

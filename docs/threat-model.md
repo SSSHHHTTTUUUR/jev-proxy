@@ -182,6 +182,41 @@ log can be planted into, grown without bound, and read by the next
 session's worker. A future change should add rotation before the channel
 is relied on for anything security-relevant.
 
+### Diagnostic checkpoints (a kept cross-session channel)
+
+Holds: checkpoint files are 0600 in a 0700 directory, reject symlinks and
+hard links, and are schema/size validated. They store the redacted owner
+goal, requirements, plans, progress digests, counters and citation IDs, not
+observation text or authority. Credential-shaped values are removed
+best-effort; an unusual format can survive, so do not paste secrets.
+
+Does not: the DSH worker runs as the same user, so a prompt-injected worker
+can list and read every checkpoint in
+`~/.local/state/dsh-jev/diagnostics` and learn another session's owner task
+text. The mode bits are not a secrecy boundary against the worker. Files
+remain until their scope is saved again or the directory is removed; there
+is no rotation or TTL. Accepted on this single-user host and listed here so
+the channel is explicit. Do not place secrets in goals or requirements.
+
+### Diagnostic evidence and exit status
+
+Holds: a failed verifier or known writer clears earlier positives even when
+a pipe or redirect hid the verifier's own exit status; a failed network,
+status or other non-writer command does not. A successful command that is
+not a recognized build, staging, read-only or verifier command is treated as
+a possible write and invalidates old proof. Pending background writer IDs
+are kept in the checkpoint and released only when a completion is observed.
+Failed observations are reserved before passing anchors, and long excerpts
+keep both ends.
+
+Does not: a piped or redirected verifier is not positive proof because its
+exit status may be the filter's. An `&&` chain with an echoed suffix is proof
+only through the chain's real verifier exit status; the echoed words are not
+proof. A recognized build name can still run arbitrary project scripts that
+write source, and a custom tool with an unrecognized read-only name is not
+proven read-only. The judge, not the bridge, decides whether a citation
+suffices.
+
 ## Residual-risk summary
 
 | Risk | Status |
@@ -192,5 +227,6 @@ is relied on for anything security-relevant.
 | Unrestricted reads outside the workspace | Accepted — no runtime primitive; markers are plugin-side filters. |
 | Symlink / resolution evasion | Accepted — matching is resolution-unaware. |
 | Verdict log as cross-session channel | Kept deliberately; rotation open. |
+| Diagnostic checkpoints as cross-session channel | Kept deliberately; worker-readable by same uid; no TTL. |
 | Approval-assist grants lost on restart | Accepted — runtime-only by design. |
 | Judge compromise | Bounded — judge can only narrow; scopes, modes, caps, and lifetime bound a bad match. |
