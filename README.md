@@ -123,15 +123,23 @@ Verdicts go to `$XDG_STATE_HOME/jev-proxy/verdicts.jsonl`, or `~/.local/state/je
 
 ## Build
 
-rustc is not assumed to be on `PATH`. From this flake's dev shell:
+Supported hosts are Fedora and Ubuntu. Install a C toolchain and rustup (CI uses Rust 1.95.0):
 
 ```console
-nix develop --command cargo test --locked
-nix develop --command cargo build --release --locked
+# Fedora
+sudo dnf install gcc rustup && rustup-init -y
+# Ubuntu
+sudo apt install build-essential curl && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ```
 
-GitHub Actions runs formatting, Clippy, Rust tests, and the shell wrapper's fake-CLI tests on pushes and pull requests.
+Then build, test, and install the binary:
 
-On the marigold host, `~/nixos/personal/scripts/update-jev-proxy.sh` does the release build and installs `~/.local/bin/jev-proxy`. `dsh-jev` starts it on demand.
+```console
+cargo test --locked
+cargo build --release --locked
+install -Dm755 target/release/jev-proxy ~/.local/bin/jev-proxy
+```
 
-See the [marigold deployment record](docs/dsh-jev-deployment.md) for active versions, profile compatibility, effective settings, and rollback.
+GitHub Actions runs formatting, Clippy, Rust tests, and the shell wrapper's fake-CLI tests on Ubuntu for pushes and pull requests.
+
+`dsh-jev` starts `~/.local/bin/jev-proxy` on demand. See the [current deployment inventory](docs/dsh-jev-deployment-current.md) for the installed layout; [the older deployment record](docs/dsh-jev-deployment.md) describes the retired NixOS setup and is kept as history.
