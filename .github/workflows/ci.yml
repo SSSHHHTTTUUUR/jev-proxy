@@ -10,7 +10,7 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       RUSTUP_TOOLCHAIN: 1.95.0
     steps:
@@ -27,3 +27,26 @@ jobs:
         run: cargo test --locked
       - name: Test review wrapper
         run: bash scripts/tests/test-opencode-review.sh
+      - name: Test bridge and evaluation helpers
+        run: node --test bridge/tests/*.test.mjs research/test_*.mjs
+      - name: Build release proxy
+        run: cargo build --release --locked
+      - name: Test launcher against the release proxy
+        env:
+          REAL_PROXY: ${{ github.workspace }}/target/release/jev-proxy
+          REAL_BRIDGE: ${{ github.workspace }}/bridge/home/tea/config/dsh/jev-bridge.mjs
+          RECORD_FILE: ${{ runner.temp }}/launcher-env
+        run: python3 -B scripts/jev-launcher-test.py
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Python 3.15
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+      - name: Test research tooling
+        run: python3 -B -m unittest discover -s research

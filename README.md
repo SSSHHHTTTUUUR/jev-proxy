@@ -52,9 +52,10 @@ Policy checks look at the arguments of tools that actually read, write, search, 
 
 ## Automatic DSH diagnostics
 
-Install both `jev-bridge.mjs` and its sibling `jev-progress.mjs` from
-`bridge/home/tea/config/dsh/` in the launcher runtime directory. Keep both
-owner-writable only. To opt in on the next launch, set these in `jev.toml`:
+Install `jev-bridge.mjs`, `jev-progress.mjs` and `jev-evidence.mjs` together
+from `bridge/home/tea/config/dsh/` alongside the release binary in
+`~/.local/lib/dsh-jev/`. Only the owner should be able to write them.
+To opt in on the next launch, set these in `jev.toml`:
 
 ```toml
 workflow_mode = "advisory"
@@ -68,8 +69,28 @@ goal for parallel classification on the configured Decisions route and
 requirements/plan extraction on the worker route. Selected redacted
 observations and task text go to Decisions, which may be a different
 provider. Redaction is best effort. Use `/jev off` before sensitive tasks.
-`/jev reset` forgets the current diagnostic task. State lives in memory.
-A new user turn starts a new task. Steering within a turn amends the goal.
+The launcher sets `DSH_JEV_DIAGNOSTIC_DIR` to
+`~/.local/state/dsh-jev/diagnostics`. Without it the bridge works in memory.
+A checkpoint is scoped by working directory, session and agent. It contains
+the redacted goal, requirements, plans, progress digests, counters, statuses
+and historical citation IDs. Sensitive text may survive redaction. Files
+are replaced atomically (0600 in a private 0700 directory) and have no TTL.
+`/jev reset` removes the current checkpoint. Check the command response
+for persistence errors before resuming a session. An unreadable checkpoint
+pauses automatic diagnostics until an explicit `/jev on` or `/jev reset`.
+An `incomplete` verdict lists defects, missing evidence and uncertain
+items separately. Missing evidence alone cannot establish a defect.
+
+See the [deployment and paired evaluation](docs/dsh-jev-deployment-current.md)
+for measured coverage, limitations and reproduction commands.
+
+Context compaction keeps the live task. After a process restart, use an
+explicit continuation such as `Continue` or `Продолжай` in the same session.
+A different new request starts a new task. Steering within a turn amends
+the goal. On restart or a goal change, fresh tool results are required; a
+restored task is not accepted until an explicit continuation and at least
+one new observation. A prior verdict is historical and cannot authorize
+an action.
 
 The bridge reviews the proposed plan against each requirement and rechecks
 an explicit worker plan. Repeated failures, unchanged probes and recurring
@@ -80,9 +101,42 @@ Use `/jev status` for progress, per-item results and evidence IDs. An
 outage, a truncated goal, a missing obligation or a failed check cannot
 supply positive evidence. The automatic path never rewrites final messages
 or grants permission. Only a successful observation on the current revision
-can be cited, one per item from at most 12 recent results. Image hashes
-indicate repetition only. The judge still decides whether the cited text
-actually demonstrates a requirement.
+can be cited, one per item. The bridge deduplicates results, supersedes
+rerun checks and discards stale evidence after a possible write. Above 256
+observations it retains 192, prioritizing failed checks, matches to individual
+obligations and verification results. Selection uses inverse term frequency.
+Acceptance, review and fact checking can send 12 to 24 records depending on
+the target count, within a combined 24,000-byte budget. Failed observations
+are reserved first, so passing anchors cannot fill the cap and hide a
+regression.
+The selector also gives every obligation a bounded head+tail excerpt; a
+decisive failure line at the end of a long log therefore survives. Wide tasks
+do not starve later obligations merely because earlier observations are long.
+Relevant results can still be omitted, and the judge decides whether a
+citation suffices. A failed verifier or known writer clears earlier
+positives, including a piped or redirected test whose own exit status is
+hidden; a failed status, network or other non-writer command does not. A
+successful unknown command is treated as a possible write; only a recognized
+build, staging, read-only or verifier command preserves proof. A pipe or
+redirect does not itself prove a check, and echoed text is never proof even
+when an `&&` chain's real verifier exit status is.
+
+Three matching accessibility snapshots can trigger a course check even if
+element handles change. Labels, values and order remain significant. This
+local heuristic adds no image requests. It cannot assess pixel-only changes.
+
+### Checkpoint privacy boundary
+
+Checkpoint files are 0600 in a 0700 directory and reject symlinks, hard
+links, foreign owners and invalid schemas. That protects other local users,
+not the DSH worker: the worker runs as the same user and can list and read
+`~/.local/state/dsh-jev/diagnostics` by design. A prompt-injected worker can
+therefore read another session's stored goal, requirements and plan. No
+observation text, API key, control token or permission is stored, and the
+directory is not a secrecy boundary. Do not put secrets in goals or
+requirements; remove the directory when retaining task text is not desired.
+Checkpoints are overwritten when a scope runs again and otherwise remain
+until the directory is removed.
 
 The scoped `POST /jev/diagnose` route uses the configured control token.
 The tools `jev_acceptance`, `jev_fact_check`, `jev_review`, `jev_context`
@@ -98,7 +152,14 @@ a real headless host with loopback worker and decision fixtures. Use
 `--course` to check delivery of a correction after repeated failed reads,
 `--missing-evidence` to require an incomplete result or `--baseline` for
 a workflow-off comparison. An optional final path to `dst` exercises
-its native DSH passthrough with the diagnostic fixtures.
+its native DSH passthrough with the diagnostic fixtures. The installed
+dsh-tui 0.21.2 print adapter (`dst -p`) validates DSH only through
+0.2.1-rc.5 and rejects 0.2.2-rc.5 with `ADAPTER_UNAVAILABLE`; use `dst dsh`
+or the headless profile until that third-party adapter is updated.
+`--outage` simulates a Decisions 503 and `--resume` reopens a real headless
+session without a fresh read.
+`python3 -B eval/tui_probe.py` checks the installed fullscreen profile in a
+temporary home using a PTY, a local upstream and synthetic credentials.
 
 ## Active steering
 
@@ -108,7 +169,7 @@ Set `workflow_mode = "staged"` to require approval for complex tasks (Idle → R
 
 | Route | Role |
 | --- | --- |
-| `GET /jev/config` | `mode`, `workflow_mode`, `automatic_diagnostics`, `per_turn_judge`, `enable_consult_tool`, `enable_doc_tools`. |
+| `GET /jev/config` | `mode`, `workflow_mode`, `automatic_diagnostics`, `per_turn_judge`, `enable_consult_tool`, `enable_doc_tools`, `approval_assist`, `approval_assist_scope_roots`, `approval_assist_max_grants`. |
 | `POST /jev/pre-execute` | Bridge hook: hard safety denials (shell & FS/search paths) and staged write locks. |
 | `POST /jev/post-execute` | Bridge hook: dirty/verified tracking, stop-escalation steering, and course-check nudges. |
 | `POST /jev/control` | `/jev on \| off \| status \| reset` workflow and session control. |
@@ -182,14 +243,21 @@ sudo dnf install gcc rustup && rustup-init -y
 sudo apt install build-essential curl && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 ```
 
-Then build, test, and install the binary:
+Then build, test, and install the launcher layout:
 
 ```console
 cargo test --locked
 cargo build --release --locked
-install -Dm755 target/release/jev-proxy ~/.local/bin/jev-proxy
+install -Dm700 target/release/jev-proxy ~/.local/lib/dsh-jev/jev-proxy
+install -Dm755 scripts/dsh-jev-launcher.py ~/.local/bin/dsh-jev
+install -Dm600 bridge/home/tea/config/dsh/jev-bridge.mjs ~/.local/lib/dsh-jev/jev-bridge.mjs
+install -Dm600 bridge/home/tea/config/dsh/jev-evidence.mjs ~/.local/lib/dsh-jev/jev-evidence.mjs
+install -Dm600 bridge/home/tea/config/dsh/jev-progress.mjs ~/.local/lib/dsh-jev/jev-progress.mjs
+test -e ~/.config/dsh/jev.toml || install -Dm600 config.example.toml ~/.config/dsh/jev.toml
 ```
 
-GitHub Actions runs formatting, Clippy, Rust tests, and the shell wrapper's fake-CLI tests on Ubuntu for pushes and pull requests.
+Review the config and provide the API keys described above. `scripts/package-release.sh 0.2.0` builds the release tarball, individual assets and `SHA256SUMS` under `target/release/`.
 
-`dsh-jev` starts `~/.local/bin/jev-proxy` on demand. See the [current deployment inventory](docs/dsh-jev-deployment-current.md) for the installed layout; [the older deployment record](docs/dsh-jev-deployment.md) describes the retired NixOS setup and is kept as history.
+GitHub Actions runs formatting, Clippy, Rust tests, Node bridge and research tests, a release build, the launcher fixture, the shell wrapper's fake-CLI tests, and the Python 3.15 research suite on Ubuntu for pushes and pull requests.
+
+`dsh-jev` starts `~/.local/lib/dsh-jev/jev-proxy` on demand. See the [current deployment inventory](docs/dsh-jev-deployment-current.md) for the installed layout; [the older deployment record](docs/dsh-jev-deployment.md) describes the retired NixOS setup and is kept as history.
